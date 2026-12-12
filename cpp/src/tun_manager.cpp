@@ -3,6 +3,8 @@
 // die, kernel-guaranteed. netsh/route calls are direct ANSI-safe captures.
 
 #include "tun_manager.h"
+#include "net_control.h"
+#include "share_policy.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -12,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 
@@ -22,7 +25,6 @@ namespace linkhelm {
 namespace {
 
 constexpr wchar_t kAdapterName[] = L"LinkHelm-IwIP";
-constexpr wchar_t kAdapterGuid[] = L"F4E4A1B2-9C3D-4E5F-8A7B-6C5D4E3F2A1B";
 constexpr char kTunGateway[] = "10.0.0.1";
 constexpr char kTunLocalIp[] = "10.0.0.2";
 
@@ -46,71 +48,14 @@ std::wstring Utf16(const std::string& s) {
 std::string AnsiToUtf8(const std::string& a) {
     if (a.empty()) return {};
     int w = MultiByteToWideChar(CP_ACP, 0, a.c_str(), -1, nullptr, 0);
-    std::wstring ws((size_t)(w ? w - 1 : 0), L'\0');
-    if (w) MultiByteToWideChar(CP_ACP, 0, a.c_str(), -1, &ws[0], w);
+    std::wstring ws((size_t)w, L'\0');
+    if (w) {MultiByteToWideChar(CP_ACP, 0, a.c_str(), -1, ws.data(), w);ws.resize((size_t)(w-1));}
     return Utf8(ws);
 }
 
-int RunCapture(const std::wstring& cmdline, std::string& out,
-               DWORD timeoutMs = 8000) {
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = wr;
-    si.hStdError = wr;
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"cmd.exe /c " + cmdline;
-    BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(wr);
-    if (!ok) { CloseHandle(rd); return -1; }
-    out.clear();
-    // beta1.1.2: the old code blocked in ReadFile() until the child closed
-    // its pipe. A hung netsh/route (very common while ICS is rebuilding the
-    // network stack) froze the caller forever -- the 20s timeout only ran
-    // AFTER the read loop. Poll PeekNamedPipe instead and hard-kill on
-    // timeout, so teardown can never hang the UI.
-    char buf[4096];
-    DWORD start = GetTickCount();
-    for (;;) {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr)) break;
-        if (avail) {
-            DWORD want = avail > sizeof(buf) ? (DWORD)sizeof(buf) : avail;
-            DWORD n = 0;
-            if (!ReadFile(rd, buf, want, &n, nullptr) || n == 0) break;
-            out.append(buf, n);
-            continue;
-        }
-        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
-        if (GetTickCount() - start >= timeoutMs) {
-            TerminateProcess(pi.hProcess, 1);
-            break;
-        }
-        Sleep(10);
-    }
-    // drain anything left after the process exited
-    for (;;) {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) || !avail)
-            break;
-        DWORD want = avail > sizeof(buf) ? (DWORD)sizeof(buf) : avail;
-        DWORD n = 0;
-        if (!ReadFile(rd, buf, want, &n, nullptr) || !n) break;
-        out.append(buf, n);
-    }
-    CloseHandle(rd);
-    WaitForSingleObject(pi.hProcess, 1500);
-    DWORD rc = 0;
-    GetExitCodeProcess(pi.hProcess, &rc);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int)rc;
+int RunCapture(const std::wstring& cmdline, std::string& out, DWORD timeoutMs = 8000) {
+    DWORD code=STILL_ACTIVE;
+    return linkhelm::RunChild(cmdline,true,timeoutMs,&out,&code) ? (int)code : -1;
 }
 
 int Run(const std::wstring& c) {
@@ -120,89 +65,36 @@ int Run(const std::wstring& c) {
 
 std::wstring Q(const std::wstring& s) { return L"\"" + s + L"\""; }
 
-// gateways currently serving dest/mask (route print, ANSI->UTF8, strict cols)
-std::vector<std::string> RouteGateways(const std::string& dest,
-                                       const std::string& mask) {
-    std::vector<std::string> out;
-    std::string raw;
-    RunCapture(L"route print -4", raw);
-    std::string txt = AnsiToUtf8(raw);
-    size_t ls = 0;
-    while (ls < txt.size()) {
-        size_t le = txt.find('\n', ls);
-        if (le == std::string::npos) le = txt.size();
-        size_t t = txt.find_first_not_of(" \t", ls);
-        if (t != std::string::npos && t < le) {
-            std::string line = txt.substr(t, le - t);
-            if (line.rfind(dest + " ", 0) == 0) {
-                int tok = 0;
-                size_t q = 0;
-                std::string gw;
-                while (tok <= 2 && q < line.size()) {
-                    while (q < line.size() && line[q] == ' ') ++q;
-                    size_t s = q;
-                    while (q < line.size() && line[q] != ' ') ++q;
-                    if (tok == 1 && line.substr(s, q - s) != mask) break;
-                    if (tok == 2) gw = line.substr(s, q - s);
-                    ++tok;
-                }
-                bool ip = !gw.empty() && gw.find('.') != std::string::npos &&
-                          gw.find_first_not_of("0123456789.") ==
-                              std::string::npos;
-                bool dup = false;
-                for (auto& g : out) if (g == gw) dup = true;
-                if (ip && !dup) out.push_back(gw);
-            }
-        }
-        ls = le + 1;
-    }
-    return out;
+// Read the native route table: no localized route-print parsing.
+bool ReadRoutes(std::vector<MIB_IPFORWARDROW>& rows) {
+    ULONG bytes=0;
+    if(GetIpForwardTable(nullptr,&bytes,FALSE)!=ERROR_INSUFFICIENT_BUFFER)return false;
+    std::vector<unsigned char> storage(bytes);
+    auto* table=reinterpret_cast<MIB_IPFORWARDTABLE*>(storage.data());
+    if(GetIpForwardTable(table,&bytes,FALSE)!=NO_ERROR)return false;
+    rows.assign(table->table,table->table+table->dwNumEntries);return true;
 }
-
-bool ListContains(const std::vector<std::string>& v, const char* s) {
-    for (auto& g : v) if (g == s) return true;
-    return false;
-}
-
-// beta1.1.2: on a zh-CN Windows the gateway column of an on-link /1 route
-// is rendered "在链路上" instead of "10.0.0.1"; the TUN address then lives
-// in the 4th (Interface) column. The old readback check ONLY looked at the
-// gateway column, so a perfectly good route was reported as
-// "route 0.0.0.0/1 readback verify failed" (screenshot #1). Accept either
-// column as proof that the route is bound to our TUN adapter.
-bool RouteBoundToTun(const std::string& dest, const std::string& mask,
-                     std::string* diag = nullptr) {
-    std::string raw;
-    RunCapture(L"route print -4", raw);
-    std::string txt = AnsiToUtf8(raw);
-    size_t ls = 0;
-    while (ls < txt.size()) {
-        size_t le = txt.find('\n', ls);
-        if (le == std::string::npos) le = txt.size();
-        size_t t = txt.find_first_not_of(" \t", ls);
-        if (t != std::string::npos && t < le) {
-            std::string line = txt.substr(t, le - t);
-            std::vector<std::string> tok;
-            size_t q = 0;
-            while (q < line.size()) {
-                while (q < line.size() && (line[q] == ' ' || line[q] == '\t'))
-                    ++q;
-                size_t s = q;
-                while (q < line.size() && line[q] != ' ' && line[q] != '\t')
-                    ++q;
-                if (s < q) tok.push_back(line.substr(s, q - s));
-            }
-            if (tok.size() >= 4 && tok[0] == dest && tok[1] == mask) {
-                const std::string& gw = tok[2];
-                const std::string& iface = tok[3];
-                if (diag) *diag += "[" + gw + " / " + iface + "] ";
-                if (gw == kTunGateway || iface == kTunGateway ||
-                    iface == kTunLocalIp) return true;
-            }
+DWORD TunnelIndex(std::wstring* friendly=nullptr){
+    ULONG bytes=0;
+    if(GetAdaptersAddresses(AF_INET,0,nullptr,nullptr,&bytes)!=ERROR_BUFFER_OVERFLOW)return 0;
+    std::vector<unsigned char> storage(bytes);
+    auto* addrs=reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
+    if(GetAdaptersAddresses(AF_INET,0,nullptr,addrs,&bytes)!=NO_ERROR)return 0;
+    for(auto* a=addrs;a;a=a->Next){
+        if(!a->AdapterName)continue;
+        std::string id=a->AdapterName, normalized;
+        for(unsigned char c:id)if(c!='{'&&c!='}')normalized+=char(toupper(c));
+        if(normalized==sharing::kTunnelGuid){
+            if(friendly)*friendly=a->FriendlyName?a->FriendlyName:L"";
+            return a->IfIndex;
         }
-        ls = le + 1;
     }
-    return false;
+    return 0;
+}
+std::wstring IPv4Text(DWORD address){
+    IN_ADDR a{};a.S_un.S_addr=address;
+    wchar_t text[INET_ADDRSTRLEN]{};
+    return InetNtopW(AF_INET,&a,text,INET_ADDRSTRLEN)?text:L"";
 }
 
 std::wstring EngineDir() {
@@ -319,7 +211,7 @@ bool TunnelManager::WriteEngineConfig(const TunnelConfig& cfg,
     std::wstring dir = EngineDir();
     *path = dir + L"\\main.yml";
     std::wstring yaml = L"tunnel:\n  name: " + std::wstring(kAdapterName) +
-        L"\n  guid: " + kAdapterGuid +
+        L"\n  guid: " + Utf16(sharing::kTunnelGuid) +
         L"\n  mtu: 1420\n  ipv4: 10.0.0.1\n  ipv6: 'fc00::1'\n  icmp: 'off'\n"
         L"socks5:\n  address: '" + cfg.phone_ip + L"'\n  port: " +
         std::to_wstring(cfg.phone_port) +
@@ -330,7 +222,7 @@ bool TunnelManager::WriteEngineConfig(const TunnelConfig& cfg,
         yaml += L"  password: '" + cfg.socks_pass + L"'\n";
     yaml += L"misc:\n  connect-timeout: 25000\n"
             L"  tcp-read-write-timeout: 300000\n"
-            L"  udp-read-write-timeout: 60000\n  max-session-count: 0\n  log-level: info\n";
+            L"  udp-read-write-timeout: 900000\n  max-session-count: 0\n  log-level: info\n";
     FILE* f = _wfopen(path->c_str(), L"wb");
     if (!f) return false;
     std::string yaml8 = Utf8(yaml);
@@ -389,52 +281,18 @@ bool TunnelManager::LaunchEngine(const std::wstring& cfg_path,
 }
 
 bool TunnelManager::WaitAdapter(int seconds, std::wstring* conn_name) {
-    std::string out;
-    // beta1.1.3: poll every 200ms instead of once per second. wintun usually
-    // publishes the adapter within ~0.3s, but the old 1s sleep plus the
-    // netsh subprocess made every connect wait 1.3-1.8s for no reason.
-    // Total budget is unchanged (seconds * 5 * 200ms).
-    for (int i = 0; i < seconds * 5; ++i) {
-        if (engine_ && WaitForSingleObject(engine_, 0) == WAIT_OBJECT_0)
-            return false;
-        RunCapture(L"netsh interface ipv4 show interfaces", out);
-        std::string txt = AnsiToUtf8(out);
-        size_t pos = 0;
-        while ((pos = txt.find('\n', pos)) != std::string::npos) {
-            size_t eol = txt.find('\n', pos + 1);
-            std::string line = txt.substr(
-                pos + 1, eol == std::string::npos
-                             ? std::string::npos : eol - pos - 1);
-            std::string low = line;
-            std::transform(low.begin(), low.end(), low.begin(), ::tolower);
-            if (low.find("linkhelm") != std::string::npos) {
-                // connection name = tokens after column 4 (idx met mtu state)
-                size_t sp = 0;
-                int tok = 0;
-                while (tok < 4 && sp < line.size()) {
-                    while (sp < line.size() && line[sp] == ' ') ++sp;
-                    while (sp < line.size() && line[sp] != ' ') ++sp;
-                    ++tok;
-                }
-                while (sp < line.size() && line[sp] == ' ') ++sp;
-                if (sp < line.size()) {
-                    std::string nm = line.substr(sp);
-                    nm.erase(nm.find_last_not_of(" \r\n\t") + 1);
-                    *conn_name = Utf16(nm);
-                    return true;
-                }
-            }
-            pos = eol == std::string::npos ? txt.size() : eol;
-        }
-        Sleep(200);   // beta1.1.3: was 1000 (see loop comment)
+    for(int i=0;i<seconds*5;++i){
+        if(engine_ && WaitForSingleObject(engine_,0)==WAIT_OBJECT_0)return false;
+        if(TunnelIndex(conn_name) && !conn_name->empty())return true;
+        Sleep(200);
     }
     return false;
 }
 
 bool TunnelManager::ConfigureAdapter(const std::wstring& conn_name) {
     std::wstring n = Q(conn_name);
-    Run(L"netsh interface ipv4 set address name=" + n +
-        L" static 10.0.0.2 255.255.255.0 10.0.0.1 1");
+    if (Run(L"netsh interface ipv4 set address name=" + n +
+        L" static 10.0.0.2 255.255.255.0 none") != 0) return false;
     // beta1.0.88: user order 119/223/114 as statics; then PROBE the phone
     // side: query each candidate via the phone SOCKS5 UDP relay and REORDER
     // primary to the first that answers (host-consistent on networks whose
@@ -485,125 +343,63 @@ bool TunnelManager::ConfigureAdapter(const std::wstring& conn_name) {
     return true;
 }
 
-bool TunnelManager::AddRoutes(const std::wstring& conn_name,
-                              std::wstring* error) {
-    // beta1.1.2: a leftover 0.0.0.0/0 -> 10.0.0.1 (metric 6) beats the real
-    // default gateway and silently hijacks EVERY subsequent packet -- incl.
-    // the SOCKS5 precheck itself. This was measured on the user's machine.
-    // Delete it and READ BACK that it is really gone before touching /1.
-    auto def = RouteGateways("0.0.0.0", "0.0.0.0");
-    if (ListContains(def, kTunGateway)) {
-        for (int k = 0; k < 3; ++k) {
-            Run(L"route delete 0.0.0.0 mask 0.0.0.0 10.0.0.1");
-            if (!ListContains(RouteGateways("0.0.0.0", "0.0.0.0"),
-                              kTunGateway)) break;
-            Sleep(120);   // beta1.1.3: was 200
-        }
-        if (log_) log_(L"removed stale TUN default route from a previous run");
-        def = RouteGateways("0.0.0.0", "0.0.0.0");
-        if (ListContains(def, kTunGateway) && log_)
-            // persistent (-p) routes and all route edits need elevation;
-            // without it the stale route keeps hijacking traffic forever
-            log_(L"WARNING: stale TUN default route could not be removed - "
-                 L"run LinkHelm as administrator to clear it");
+bool TunnelManager::AddRoutes(const std::wstring& conn_name, std::wstring* error) {
+    const DWORD index=TunnelIndex();
+    auto fail=[&](const wchar_t* message){if(error)*error=message;CleanRoutes();return false;};
+    if(!index)return fail(L"LinkHelm adapter GUID not found");
+    std::vector<MIB_IPFORWARDROW> rows;
+    if(!ReadRoutes(rows))return fail(L"IPv4 route table unavailable");
+    const DWORD mask=inet_addr("128.0.0.0"), gateway=inet_addr(kTunGateway);
+    // Reject concurrent split-default tunnels instead of reporting connected.
+    for(auto& row:rows)if(row.dwForwardMask==mask && (row.dwForwardDest==0 || row.dwForwardDest==inet_addr("128.0.0.0")) && row.dwForwardIfIndex!=index)
+        return fail(L"Another VPN owns a /1 route; disconnect it before connecting LinkHelm");
+    // Preserve the actual phone route, not the first unrelated default gateway.
+    IN_ADDR peer{}; MIB_IPFORWARDROW best{};
+    if(InetPtonW(AF_INET,phone_ip_.c_str(),&peer)!=1 || GetBestRoute(peer.S_un.S_addr,0,&best)!=NO_ERROR || best.dwForwardIfIndex==index)
+        return fail(L"No direct route to the phone");
+    if(best.dwForwardMask==0 || best.dwForwardMask==mask){
+        auto hop=IPv4Text(best.dwForwardNextHop);
+        if(hop.empty()||best.dwForwardNextHop==0)return fail(L"Phone route cannot be pinned safely");
+        std::wstring command=L"route add "+phone_ip_+L" mask 255.255.255.255 "+hop+L" metric 1 IF "+std::to_wstring(best.dwForwardIfIndex);
+        if(Run(command)!=0)return fail(L"Phone return route failed");
+        owned_routes_.push_back(L"route delete "+phone_ip_+L" mask 255.255.255.255 "+hop+L" IF "+std::to_wstring(best.dwForwardIfIndex));
     }
-    // return route to phone via original default gw
-    if (!def.empty() && !phone_ip_.empty()) {
-        std::string gw = def[0];
-        std::wstring wgw = Utf16(gw);
-        std::wstring rc = L"route add " + phone_ip_ +
-                          L" mask 255.255.255.255 " + wgw + L" metric 1";
-        if (Run(rc) == 0) {
-            phone_route_gw_ = wgw;
-            if (log_) log_(L"return route to phone pinned via " + wgw);
-        }
+    // Remove only stale default routes on the exact LinkHelm adapter.
+    for(auto& row:rows)if(row.dwForwardDest==0&&row.dwForwardMask==0&&row.dwForwardIfIndex==index&&row.dwForwardNextHop==gateway){
+        if(DeleteIpForwardEntry(&row)!=NO_ERROR)return fail(L"Stale LinkHelm default route could not be removed");
     }
-    // TUN interface index
-    int tunIdx = 0;
-    {
-        std::string out;
-        RunCapture(L"netsh interface ipv4 show interfaces", out);
-        std::string txt = AnsiToUtf8(out);
-        size_t pos = 0;
-        while ((pos = txt.find('\n', pos)) != std::string::npos) {
-            size_t eol = txt.find('\n', pos + 1);
-            std::string line = txt.substr(
-                pos + 1, eol == std::string::npos
-                             ? std::string::npos : eol - pos - 1);
-            std::string low = line;
-            std::transform(low.begin(), low.end(), low.begin(), ::tolower);
-            if (low.find("linkhelm") != std::string::npos) {
-                tunIdx = atoi(line.c_str());
-                if (tunIdx > 0) break;
+    for(const auto* dest:{L"0.0.0.0",L"128.0.0.0"}){
+        const DWORD address=dest[0]==L'0'?0:inet_addr("128.0.0.0");
+        bool exists=false;
+        for(auto& row:rows)if(row.dwForwardDest==address&&row.dwForwardMask==mask&&row.dwForwardIfIndex==index){
+            if(row.dwForwardNextHop!=gateway)return fail(L"Unexpected route on LinkHelm adapter");
+            exists=true;
+        }
+        if(!exists){
+            std::wstring command=std::wstring(L"route add ")+dest+L" mask 128.0.0.0 10.0.0.1 metric 1 IF "+std::to_wstring(index);
+            if(Run(command)!=0)return fail(L"LinkHelm /1 route add failed");
+        }
+        // Existing rows on our stable adapter are LinkHelm's stale rows only.
+        owned_routes_.push_back(std::wstring(L"route delete ")+dest+L" mask 128.0.0.0 10.0.0.1 IF "+std::to_wstring(index));
+        bool verified=false;
+        for(int attempt=0;attempt<4&&!verified;++attempt){
+            if(!ReadRoutes(rows))return fail(L"Route readback failed");
+            for(auto& row:rows)if(row.dwForwardDest==address&&row.dwForwardMask==mask){
+                if(row.dwForwardIfIndex!=index)return fail(L"Concurrent VPN route detected");
+                verified=true;
             }
-            pos = eol == std::string::npos ? txt.size() : eol;
+            if(!verified)Sleep(150);
         }
-    }
-    for (const char* destC : {"0.0.0.0", "128.0.0.0"}) {
-        std::string dest = destC;
-        // A /1 route already bound to our TUN is fine (idempotent reconnect).
-        // Another VPN's /1 must be skipped instead of failing `route add`.
-        if (RouteBoundToTun(dest, "128.0.0.0")) {
-            if (log_) log_(L"route " + Utf16(dest) +
-                           L"/1 already bound to TUN, skipped");
-            continue;
-        }
-        auto existing = RouteGateways(dest, "128.0.0.0");
-        if (!existing.empty()) {
-            if (log_) log_(L"route " + Utf16(dest) + L"/1 exists, skipped");
-            continue;
-        }
-        std::wstring cmd = L"route add " + Utf16(dest) +
-                           L" mask 128.0.0.0 10.0.0.1 metric 1";
-        if (tunIdx) cmd += L" IF " + std::to_wstring(tunIdx);
-        int rc = Run(cmd);
-        if (rc != 0 && tunIdx) {
-            rc = Run(L"route add " + Utf16(dest) +
-                     L" mask 128.0.0.0 10.0.0.1 metric 1");
-        }
-        if (rc != 0) {
-            if (error)
-                *error = L"route add " + Utf16(dest) + L"/1 failed: another VPN?";
-            CleanRoutes();
-            return false;
-        }
-        // readback verify: the route table needs a few hundred ms to publish
-        // a freshly added /1. Accept "10.0.0.1" in EITHER the gateway or the
-        // interface column (zh-CN renders on-link gateways as "在链路上").
-        // Retry, then report exactly what route print showed.
-        std::string diag;
-        bool bound = RouteBoundToTun(dest, "128.0.0.0", &diag);
-        for (int k = 0; k < 3 && !bound; ++k) {
-            Sleep(150);   // beta1.1.3: was 300; route print itself takes ~200ms
-            diag.clear();
-            bound = RouteBoundToTun(dest, "128.0.0.0", &diag);
-        }
-        if (!bound) {
-            if (log_)
-                log_(L"[tun] route " + Utf16(dest) + L"/1 readback: " +
-                     (diag.empty() ? L"no matching row" : Utf16(diag)) +
-                     L", ifIndex=" + std::to_wstring(tunIdx));
-            if (error) *error = L"route " + Utf16(dest) + L"/1 readback verify failed";
-            CleanRoutes();
-            return false;
-        }
+        if(!verified)return fail(L"LinkHelm /1 route readback failed");
     }
     return true;
 }
 
-void TunnelManager::CleanRoutes() {
-    // beta1.1.2: one cmd.exe for all four deletes instead of 3-4 separate
-    // child processes. Teardown used to spawn ~5 processes on EVERY failed
-    // connect, which is what made quitting (and retrying) feel glacial.
-    std::wstring cmds =
-        L"route delete 0.0.0.0 mask 128.0.0.0 10.0.0.1"
-        L" & route delete 128.0.0.0 mask 128.0.0.0 10.0.0.1"
-        L" & route delete 0.0.0.0 mask 0.0.0.0 10.0.0.1";
-    if (!phone_route_gw_.empty() && !phone_ip_.empty())
-        cmds += L" & route delete " + phone_ip_ +
-                L" mask 255.255.255.255 " + phone_route_gw_;
-    Run(cmds);
-    phone_route_gw_.clear();
+void TunnelManager::CleanRoutes(){
+    for(auto it=owned_routes_.rbegin();it!=owned_routes_.rend();++it){
+        if(Run(*it)!=0&&log_)log_(L"[tun] route cleanup not confirmed: "+*it);
+    }
+    owned_routes_.clear();
 }
 
 void TunnelManager::MonitorLoop() {
@@ -675,7 +471,10 @@ bool TunnelManager::Start(const TunnelConfig& cfg, std::wstring* error) {
         Stop();
         return false;
     }
-    ConfigureAdapter(conn_name_);
+    if (!ConfigureAdapter(conn_name_)) {
+        if(error)*error=L"LinkHelm adapter configuration failed";
+        Stop();return false;
+    }
     if (log_) log_(L"adapter " + conn_name_ + L" configured; adding /1 routes...");
     if (!AddRoutes(conn_name_, error)) {
         Stop();
@@ -699,6 +498,7 @@ void TunnelManager::Stop() {
     up_.store(false);
     if (impl_->stop_evt) SetEvent(impl_->stop_evt);  // wake monitor instantly
     if (monitor_.joinable()) monitor_.join();
+    if(touched_.load())CleanRoutes();
     if (engine_) {
         if (impl_->job) TerminateJobObject(impl_->job, 0);
         CloseHandle(engine_);
@@ -706,7 +506,6 @@ void TunnelManager::Stop() {
         engine_pid_ = 0;
     }
     if (!touched_.exchange(false)) return;  // precheck-only failure: nothing to undo
-    CleanRoutes();
     Run(L"netsh interface set interface " + Q(kAdapterName) + L" disable");
     if (log_) log_(L"disconnected; routes cleaned.");
 }

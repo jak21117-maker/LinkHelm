@@ -9,8 +9,8 @@
 #   bash /mnt/c/Users/90935/WorkBuddy/2026-10-15-18-57-46/linkhelm_repo/ci/build-lwip-wsl.sh
 #
 # 产物:
-#   laptop_proxy/engine/hev-socks5-tunnel.exe   (lwIP 数据面，默认内核)
-#   laptop_proxy/engine/wintun.dll              (引擎同目录，LoadLibrary 依赖)
+#   cpp/runtime/engine/hev-socks5-tunnel.exe   (lwIP 数据面，默认内核)
+#   cpp/runtime/engine/wintun.dll              (引擎同目录，LoadLibrary 依赖)
 # 同时打印 SHA-256，请回填 DEPENDENCY_LOCK.md 的 lwIP 段落（任务书 104-B）。
 # ============================================================================
 set -euo pipefail
@@ -18,7 +18,7 @@ set -euo pipefail
 HEV_TAG="2.19.1"   # 锁定版本；升级时同步更新 DEPENDENCY_LOCK.md
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENGINE_OUT="$SCRIPT_DIR/../laptop_proxy/engine"
+ENGINE_OUT="$SCRIPT_DIR/../cpp/runtime/engine"
 mkdir -p "$ENGINE_OUT"
 
 WORK="$(mktemp -d /tmp/hev-build.XXXXXX)"

@@ -38,6 +38,9 @@
 #include <shellapi.h>
 #include <stdio.h>
 #include <string>
+#include <cctype>
+#include <cstdint>
+#include "share_policy.h"
 #include <vector>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -54,8 +57,9 @@ std::string WideToUtf8(const wchar_t* w) {
     if (!w) return "";
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
     if (n <= 0) return "";
-    std::string s(size_t(n - 1), '\0');
+    std::string s(size_t(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
+    s.resize(size_t(n-1));
     return s;
 }
 
@@ -194,8 +198,8 @@ std::vector<Entry> EnumEntries(std::string& err) {
                 BSTR n = GetBStrProp(props, 8);
                 BSTR d = GetBStrProp(props, 9);
                 e.guid = NormalizeGuid(g ? g : L"");
-                e.name = JsonEscape(WideToUtf8(n ? n : L""));
-                e.device = JsonEscape(WideToUtf8(d ? d : L""));
+                e.name = WideToUtf8(n ? n : L"");
+                e.device = WideToUtf8(d ? d : L"");
                 if (g) SysFreeString(g);
                 if (n) SysFreeString(n);
                 if (d) SysFreeString(d);
@@ -206,8 +210,11 @@ std::vector<Entry> EnumEntries(std::string& err) {
             if (SUCCEEDED(mgr.Call(9, conn.p, &cfgUnk)) && cfgUnk) {
                 e.cfgUnk = cfgUnk;
                 e.cfg = Vt(cfgUnk);
-                e.enabled = GetBoolProp(e.cfg, 7);
+                VARIANT_BOOL enabled = VARIANT_FALSE;
+                if (FAILED(e.cfg.Call(7,&enabled))) err="Cannot verify sharing state";
+                e.enabled = enabled != VARIANT_FALSE;
                 e.type = e.enabled ? GetLongProp(e.cfg, 8) : -1;
+                if(e.enabled && e.type!=0 && e.type!=1)err="Unknown sharing type";
             }
             out.push_back(std::move(e));
         }
@@ -277,8 +284,9 @@ int CmdListEthernet() {
 int CmdEnable(const char* outputGuidNarrow) {
     std::string err;
     auto entries = EnumEntries(err);
-    if (entries.empty()) {
+    if (entries.empty() || !err.empty()) {
         printf("{\"error\":\"%s\"}", JsonEscape(err).c_str());
+        ReleaseEntries(entries);
         return 0;
     }
     std::string outputGuid = outputGuidNarrow;
@@ -296,8 +304,7 @@ int CmdEnable(const char* outputGuidNarrow) {
         // beta1.0.85 (user-confirmed): the TUN is LinkHelm-IwIP. Match the
         // exact name first; wintun device description is the fallback for
         // machines where the NetCfg connection name drifted.
-        bool isSource = e.name == "LinkHelm-IwIP"
-                        || e.device.find("wintun") != std::string::npos;
+        bool isSource = e.guid == sharing::kTunnelGuid;
         if (isSource && !source) source = &e;
         if (e.guid == outputGuid) output = &e;
     }
@@ -315,6 +322,7 @@ int CmdEnable(const char* outputGuidNarrow) {
         ReleaseEntries(entries);
         return 0;
     }
+    if (!source->cfgUnk || !output->cfgUnk) { printf("{\"error\":\"Adapter sharing configuration unavailable\"}"); ReleaseEntries(entries); return 0; }
     if (source->guid == output->guid) {
         printf("{\"error\":\"VPN and output adapter must be different.\"}");
         ReleaseEntries(entries);
@@ -335,24 +343,15 @@ int CmdEnable(const char* outputGuidNarrow) {
         }
         previousJson += "]";
     }
-    bool alreadyConfigured = active.size() == 2;
-    if (alreadyConfigured) {
-        bool srcPub = false, outPriv = false;
-        for (auto* e : active) {
-            if (e->guid == source->guid && e->type == 0) srcPub = true;
-            if (e->guid == output->guid && e->type == 1) outPriv = true;
-        }
-        alreadyConfigured = srcPub && outPriv;
-    } else if (!active.empty()) {
-        // foreign sharing in use
-        printf("{\"error\":\"Internet Connection Sharing is already in use by another adapter. "
-               "Disable that sharing before starting Console Bridge.\"}");
-        ReleaseEntries(entries);
-        return 0;
+    std::vector<sharing::Member> current;
+    for (auto* e : active) current.push_back({e->guid, e->type});
+    const auto decision = sharing::PlanStart(current, source->guid, output->guid);
+    const bool alreadyConfigured = decision == sharing::StartPlan::ExternalSame;
+    if (decision == sharing::StartPlan::Conflict) {
+        printf("{\"error\":\"Internet Connection Sharing already in use; existing settings untouched.\"}");
+        ReleaseEntries(entries); return 0;
     }
     if (!alreadyConfigured) {
-        // disable actives, then enable source(0)/output(1)
-        for (auto* e : active) e->cfg.Call(10);  // DisableSharing
         HRESULT h1 = source->cfg.Call(9, (void*)0);  // EnableSharing(0)
         HRESULT h2 = output->cfg.Call(9, (void*)1);  // EnableSharing(1)
         bool ok = SUCCEEDED(h1) && SUCCEEDED(h2)
@@ -362,17 +361,16 @@ int CmdEnable(const char* outputGuidNarrow) {
                   && GetLongProp(output->cfg, 8) == 1;
         if (!ok) {
             // rollback: disable ours, restore previous
-            source->cfg.Call(10);
-            output->cfg.Call(10);
-            for (auto* e : active) e->cfg.Call(9, (void*)(intptr_t)e->type);
-            printf("{\"error\":\"Windows did not enable Internet Connection Sharing (rolled back).\"}");
+            const HRESULT r1 = source->cfg.Call(10), r2 = output->cfg.Call(10);
+            const bool rolled = SUCCEEDED(r1) && SUCCEEDED(r2) && !GetBoolProp(source->cfg,7,true) && !GetBoolProp(output->cfg,7,true);
+            printf("{\"error\":\"ICS enable failed\",\"unresolved\":%s}", rolled ? "false" : "true");
             ReleaseEntries(entries);
             return 0;
         }
     }
     printf("{\"source_guid\":\"%s\",\"output_guid\":\"%s\",\"output_name\":\"%s\","
            "\"previous\":%s,\"owned\":%s}",
-           source->guid.c_str(), output->guid.c_str(), output->name.c_str(),
+           source->guid.c_str(), output->guid.c_str(), JsonEscape(output->name).c_str(),
            previousJson.c_str(), alreadyConfigured ? "false" : "true");
     ReleaseEntries(entries);
     return 0;
@@ -415,41 +413,22 @@ int CmdDisable(const char* stateJson) {
 
     std::string err;
     auto entries = EnumEntries(err);
-    if (entries.empty()) {
+    if (entries.empty() || !err.empty()) {
         printf("{\"error\":\"%s\"}", JsonEscape(err).c_str());
-        return 0;
-    }
-    // foreign-sharing guard: an enabled entry that is neither ours nor in
-    // "previous" means the user changed sharing outside the app.
-    std::string previous = JsonField(state, "previous");
-    for (auto& e : entries) {
-        if (!e.enabled) continue;
-        if (e.guid == sourceGuid || e.guid == outputGuid) continue;
-        if (previous.find(e.guid) != std::string::npos) continue;
-        printf("{\"error\":\"Sharing was changed outside this app. Leaving those "
-               "settings untouched; inspect Windows adapter Sharing settings.\"}");
         ReleaseEntries(entries);
         return 0;
     }
-    for (auto& e : entries) {
-        if (e.guid == sourceGuid || e.guid == outputGuid) {
-            if (e.enabled) e.cfg.Call(10);  // DisableSharing
-        }
+    std::vector<sharing::Member> current;
+    for (auto& e : entries) if (e.enabled) current.push_back({e.guid, e.type});
+    if (sourceGuid != sharing::kTunnelGuid || JsonField(state,"previous") != "[]" || !sharing::MayStop(current,sourceGuid,outputGuid)) {
+        printf("{\"error\":\"Sharing ownership changed; settings untouched.\"}");
+        ReleaseEntries(entries); return 0;
     }
-    // restore previous pairs: scan "previous" for {"guid":"X","type":N}
-    size_t pos = 0;
-    while ((pos = previous.find("\"guid\":\"", pos)) != std::string::npos) {
-        size_t s = pos + 8;
-        size_t epos = previous.find('"', s);
-        std::string g = previous.substr(s, epos - s);
-        size_t tpos = previous.find("\"type\":", epos);
-        long type = 0;
-        if (tpos != std::string::npos) type = atol(previous.c_str() + tpos + 7);
-        for (auto& e : entries) {
-            if (e.guid == g) { e.cfg.Call(9, (void*)(intptr_t)type); break; }
-        }
-        pos = epos;
+    bool ok = true;
+    for (auto& e : entries) if ((e.guid==sourceGuid || e.guid==outputGuid) && e.enabled) {
+        if (FAILED(e.cfg.Call(10)) || GetBoolProp(e.cfg,7,true)) ok=false;
     }
+    if (!ok) { printf("{\"error\":\"ICS disable not confirmed\"}"); ReleaseEntries(entries); return 0; }
     printf("{\"ok\":true}");
     ReleaseEntries(entries);
     return 0;

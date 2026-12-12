@@ -55,7 +55,7 @@ private:
     std::wstring conn_name_;       // resolved adapter connection name
     std::wstring phone_ip_;
     std::wstring phone_port_;
-    std::wstring phone_route_gw_;
+    std::vector<std::wstring> owned_routes_;
 
     // beta1.1.2: Stop() used to run the FULL route/netsh cleanup on EVERY
     // failure -- even when the SOCKS5 precheck failed and nothing was ever

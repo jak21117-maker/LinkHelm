@@ -86,8 +86,9 @@ object HostCredentials {
 
 class HostService : Service() {
 
-    private var proxyServer: ProxyServer? = null
-    private var pendingServer: ProxyServer? = null
+    private val proxyLifecycle = Any()
+    @Volatile private var proxyServer: ProxyServer? = null
+    @Volatile private var pendingServer: ProxyServer? = null
     // v1.5.45 (beta1.0.1): file-transfer receiver (trial) — lives and dies with
     // the sharing session, reuses the SOCKS5 credentials.
     // beta1.0.93: file-transfer receiver moved to the FileTransferLive
@@ -95,7 +96,7 @@ class HostService : Service() {
     // v1.4.0: independent HTTP proxy module for iPhone / no-VPN clients (port 8081).
     // Failure here is non-fatal — the SOCKS5 path stays fully independent.
     @Volatile
-    private var httpProxyServer: HttpProxyServer? = null
+    @Volatile private var httpProxyServer: HttpProxyServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -346,7 +347,7 @@ class HostService : Service() {
 
     /** v1.5.0: live turbo resize on the running proxy (no share restart). */
     private fun applyTurbo(enabled: Boolean) {
-        proxyServer?.applyTurboMode(enabled)
+        (proxyServer ?: pendingServer)?.applyTurboMode(enabled)
     }
 
     /** v1.5.45 (beta1.0.1): rebuild the file-transfer receiver from current prefs.
@@ -363,7 +364,7 @@ class HostService : Service() {
 
     /** v1.5.43: live SOCKS5 credential update on the running proxy (no share restart). */
     private fun applyAuth(user: String, pass: String): Boolean {
-        val server = proxyServer ?: return false
+        val server = proxyServer ?: pendingServer ?: return false
         return server.applySocksCredentials(user, pass)
     }
 
@@ -588,7 +589,11 @@ class HostService : Service() {
      * WifiP2pGroup.getInterface(), not from peer APIs that may be null.
      */
     private fun startProxyForGroup() {
-        val epoch = stateEpoch.incrementAndGet()
+        val epoch = synchronized(proxyLifecycle) {
+            val next = stateEpoch.incrementAndGet()
+            stopProxyLocked()
+            next
+        }
         publishEndpoint(STATUS_GROUP_READY)
         waitForP2pAddressAndBind(epoch, attempt = 0)
     }
@@ -702,11 +707,13 @@ class HostService : Service() {
             socksPass = socksPass
         )
         val server: ProxyServer = ProxyServer(config, AndroidProxyLogger)
-        pendingServer = server
-        // v1.5.45 (beta1.0.1): restore the persisted Turbo toggle as a full
-        // resource profile (bounded session caps), not just a thread number.
-        if (turboMode) server.applyTurboMode(true)
-        server.start()
+        synchronized(proxyLifecycle) {
+            if (epoch != stateEpoch.get() || !isServiceRunning) return
+            if (pendingServer != null || proxyServer != null) return
+            pendingServer = server
+            if (turboMode) server.applyTurboMode(true)
+            server.start()
+        }
         Log.i("HostService", "Proxy binding 0.0.0.0:${config.port}, display=$displayIp on iface ${ifaceName ?: "?"} (epoch=$epoch)")
         thread(name = "HostService-ProxyWatch", isDaemon = true) {
             val bound = server.awaitStarted(BIND_TIMEOUT_MS)
@@ -716,7 +723,6 @@ class HostService : Service() {
             }
             if (!bound) {
                 server.stop()
-                pendingServer = null
                 failProxy(epoch, "PROXY_BIND_FAILED", "addr=0.0.0.0:${config.port} iface=$ifaceName")
                 return@thread
             }
@@ -725,10 +731,10 @@ class HostService : Service() {
             // the SOCKS5 handshake independently of interface address resolution.
             // v1.3.2: one retry — a freshly bound accept queue can transiently
             // refuse on some devices; only fail after the retry also errors.
-            var handshakeError = socksSelfTest("127.0.0.1", config.port, config.socksUser, config.socksPass)
+            var handshakeError = socksSelfTest("127.0.0.1", config.port, server.config.socksUser, server.config.socksPass)
             if (handshakeError != null && epoch == stateEpoch.get() && isServiceRunning) {
                 Thread.sleep(200)
-                handshakeError = socksSelfTest("127.0.0.1", config.port, config.socksUser, config.socksPass)
+                handshakeError = socksSelfTest("127.0.0.1", config.port, server.config.socksUser, server.config.socksPass)
             }
             if (epoch != stateEpoch.get() || !isServiceRunning) {
                 server.stop()
@@ -736,12 +742,16 @@ class HostService : Service() {
             }
             if (handshakeError != null) {
                 server.stop()
-                pendingServer = null
                 failProxy(epoch, "SOCKS_HANDSHAKE_FAILED", handshakeError)
                 return@thread
             }
-            pendingServer = null
-            proxyServer = server
+            synchronized(proxyLifecycle) {
+                if (epoch != stateEpoch.get() || !isServiceRunning || pendingServer !== server) {
+                    server.stop(); return@thread
+                }
+                pendingServer = null
+                proxyServer = server
+            }
             // v1.5.41: restore the SOCKS5 compatibility mode (Karing/Streisand) persisted
             // toggle on every fresh share session.
             val socksCompat = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
@@ -754,7 +764,10 @@ class HostService : Service() {
             // v1.4.0: independent HTTP proxy module (iPhone proxy-free / no-VPN clients).
             // Non-fatal: its failure never downgrades the SOCKS5 session.
             val httpPort = startHttpProxyLocked(epoch, displayIp, server)
-            publishEndpoint(STATUS_SOCKS_READY, ip = displayIp, port = config.port, iface = ifaceName, httpPort = httpPort)
+            synchronized(proxyLifecycle) {
+                if (epoch != stateEpoch.get() || !isServiceRunning || proxyServer !== server) return@thread
+                publishEndpoint(STATUS_SOCKS_READY, ip = displayIp, port = config.port, iface = ifaceName, httpPort = httpPort)
+            }
             Log.i("HostService", "SOCKS_READY on 0.0.0.0:${config.port} (display=$displayIp, iface=${ifaceName ?: "?"}, httpProxy=$httpPort)")
             updateNotification("✓ Sharing Active ($displayIp:${config.port})")
 
@@ -830,7 +843,8 @@ class HostService : Service() {
                 allowedClientRanges = listOf("127.0.0.0/8", cidrFor(displayIp)),
                 // v1.4.4: kicked devices are denied here too. The set instance is
                 // shared, so kicks issued after this call are also enforced.
-                blockedClients = socksServer.blockedClientsView()
+                blockedClients = socksServer.blockedClientsView(),
+                sharedServer = socksServer
             )
             httpProxy.start()
             if (!httpProxy.awaitStarted(2_000L) || httpProxy.listeningPort <= 0) {
@@ -838,7 +852,12 @@ class HostService : Service() {
                 httpProxy.stop()
                 return -1
             }
-            httpProxyServer = httpProxy
+            synchronized(proxyLifecycle) {
+                if (epoch != stateEpoch.get() || !isServiceRunning || proxyServer !== socksServer) {
+                    httpProxy.stop(); return -1
+                }
+                httpProxyServer = httpProxy
+            }
             Log.i("HostService", "HTTP proxy ready on 0.0.0.0:${httpProxy.listeningPort} (iPhone proxy-free)")
             httpProxy.listeningPort
         } catch (error: Throwable) {
@@ -847,26 +866,25 @@ class HostService : Service() {
         }
     }
 
-    private fun failProxy(epoch: Long, code: String, detail: String) {
-        if (epoch != stateEpoch.get()) return
+    private fun failProxy(epoch: Long, code: String, detail: String) = synchronized(proxyLifecycle) {
+        if (epoch != stateEpoch.get()) return@synchronized
         Log.e("HostService", "Proxy start failed: $code ($detail)")
+        stopProxyLocked()
         publishEndpoint("FAILED:$code")
-        proxyServer?.stop()
-        pendingServer?.stop()
-        httpProxyServer?.stop()
-        httpProxyServer = null
-        proxyServer = null
-        pendingServer = null
         updateNotification("✗ $code")
     }
 
-    private fun stopProxyLocked() {
-        proxyServer?.stop()
-        pendingServer?.stop()
-        httpProxyServer?.stop()
+    private fun stopProxyLocked() = synchronized(proxyLifecycle) {
+        val http = httpProxyServer
+        val primary = proxyServer
+        val pending = pendingServer
         httpProxyServer = null
         proxyServer = null
         pendingServer = null
+        http?.stop()
+        primary?.stop()
+        if (pending !== primary) pending?.stop()
+        Unit
     }
 
     private fun cidrFor(ip: String): String {
@@ -919,39 +937,26 @@ class HostService : Service() {
             java.net.Socket().use { socket ->
                 socket.connect(java.net.InetSocketAddress(host, port), SELF_TEST_TIMEOUT_MS)
                 socket.soTimeout = SELF_TEST_TIMEOUT_MS
-                // v1.5.43: host now requires RFC 1929 — offer no-auth AND user/pass,
-                // then answer the subnegotiation when the server selects 0x02.
-                socket.getOutputStream().write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
-                socket.getOutputStream().flush()
-                val reply = ByteArray(2)
-                var read = 0
-                val input = socket.getInputStream()
-                while (read < 2) {
-                    val n = input.read(reply, read, 2 - read)
-                    if (n < 0) break
-                    read += n
+                // v1.5.43: the host requires RFC 1929 — the shared STRICT
+                // greeting fails when the server picks no-auth.
+                val reason = Socks5Parser.clientGreeting(
+                    socket.getInputStream(), socket.getOutputStream(),
+                    socksUser, socksPass, Socks5Parser.AuthPolicy.STRICT
+                )
+                when {
+                    reason == null -> null
+                    reason.startsWith("short_greeting:") ->
+                        "short reply (${reason.substringAfter(':')} bytes)"
+                    reason.startsWith("short_auth:") ->
+                        "short auth reply (${reason.substringAfter(':')} bytes)"
+                    reason.startsWith("bad_version:") ->
+                        "bad version ${reason.substringAfter(':')}"
+                    reason.startsWith("method_rejected:") ->
+                        "method refused ${reason.substringAfter(':')}"
+                    reason == "no_auth_offered" ->
+                        "server accepted no-auth (auth not enforced?)"
+                    else -> "auth failed (bad credentials?)"   // auth_failed
                 }
-                if (read < 2) return "short reply ($read bytes)"
-                if (reply[0] != 0x05.toByte()) return "bad version 0x%02x".format(reply[0])
-                when (reply[1].toInt() and 0xFF) {
-                    0x02 -> {
-                        val auth = Socks5Parser.buildUserPassRequest(socksUser, socksPass)
-                        socket.getOutputStream().write(auth)
-                        socket.getOutputStream().flush()
-                        val authReply = ByteArray(2)
-                        var got = 0
-                        while (got < 2) {
-                            val n = input.read(authReply, got, 2 - got)
-                            if (n < 0) break
-                            got += n
-                        }
-                        if (got < 2) return "short auth reply ($got bytes)"
-                        if (authReply[1] != 0x00.toByte()) return "auth failed (bad credentials?)"
-                    }
-                    0x00 -> return "server accepted no-auth (auth not enforced?)"
-                    else -> return "method refused 0x%02x".format(reply[1])
-                }
-                null
             }
         } catch (e: Exception) {
             "${e.javaClass.simpleName}: ${e.message}"

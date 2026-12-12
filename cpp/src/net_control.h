@@ -12,6 +12,8 @@
 
 namespace linkhelm {
 
+bool RunChild(const std::wstring& cmd, bool inherit_err, DWORD timeout_ms, std::string* out, DWORD* exit_code);
+
 struct AdapterInfo {
     std::wstring name;
     unsigned long type = 0;      // IF_TYPE_*

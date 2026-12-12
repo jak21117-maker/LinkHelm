@@ -1,0 +1,67 @@
+LinkHelm 1.2.0 - local regression results
+Status: source candidate; full native builds and device acceptance pending.
+Environment: Linux; OpenJDK 21.0.12.1; kotlinc-jvm 1.9.0; GCC 14.2.0.
+Executed checks: 23 host gateway + 6 file-transfer + 7 ICS policy = 36 PASS records.
+The gateway test compiles the actual modified Kotlin classes and uses real loopback sockets with test-only Android shims. The file-transfer test uses the unchanged Kotlin receiver and a filesystem-backed SAF substitute. ICS checks are C++ pure policy/parser tests, not Windows COM/WinRT integration tests.
+No full Windows EXE or Android APK build, no real Wi-Fi Direct/ICS/Internet/throughput/device test was performed. No claim of measured speedup or release-ready interoperability. See BUILD_1.2.0.md for remaining tests.
+
+--- host_jvm: 23 PASS ---
+app/src/main/java/com/linkhelm/app/ProxyServer.kt:1203:13: warning: the value '"TARGET_CONNECT"' assigned to 'var stage: String defined in com.linkhelm.app.ProxyServer.handleTcpConnect' is never used
+            stage = "TARGET_CONNECT"
+            ^
+app/src/main/java/com/linkhelm/app/ProxyServer.kt:1217:13: warning: the value '"REPLY"' assigned to 'var stage: String defined in com.linkhelm.app.ProxyServer.handleTcpConnect' is never used
+            stage = "REPLY"
+            ^
+/tmp/tmp.qRIxNusFnd/L10n.kt:2:32: warning: parameter 'zh' is never used
+object L10n { fun tr(en:String,zh:String):String=en }
+                               ^
+PASS 800/1400 pre-dial reservations, 50 per lane, shrink without over-admission, idempotent release
+PASS auth rejection releases slot
+PASS four concurrent SOCKS5 TCP echo sessions
+PASS two UDP associations each count once; 6 TCP + 2 UDP fill shared 8-slot accounting
+PASS cap rejects new connection; existing TCP and UDP stay usable
+PASS TCP and UDP drain to zero
+PASS fresh SOCKS5 connection after drain
+PASS local I/O multiplexing: one Selector, four independent SOCKS5 streams
+PASS explicit host stop releases live slot
+PASS production 16 IO groups: 64 SOCKS5 sessions, 0 persistent dial workers, balanced loads and exact payloads
+PASS production Selector 1 MiB echo, delayed read, partial writes and TCP half-close
+PASS UDP source-specific reply routing and idle control lease release
+PASS production strong mode: 28 actual IO groups and 111 live sessions
+PASS live 28-to-16 resize: no established flow dropped; extra groups retire after drain
+PASS 63 live production sessions cancel; all IO workers and leases drained
+PASS 10 mixed TCP/UDP admission rounds (120 competing attempts, per-client cap 8; primary + secondary, all drain)
+PASS invalid port, injected timeout/no-route, real refusal, subsequent TCP recovery, cancelled target dial and one-shot generation
+PASS 20 immediate start/stop rounds, primary+secondary listener and worker drain
+PASS active HTTP CONNECT stop and 20 immediate HTTP start/stop rounds
+PASS HTTP CONNECT and SOCKS share one admission ceiling and IO pool
+PASS HTTP 2 MiB POST streams exact bytes through shared IO, response intact
+PASS HTTP conflicting length rejected before target dial
+PASS unified client greeting, wrong credential rejection and DNS-over-UDP probe through actual shared relay (local DNS fixture)
+
+--- file_jvm: 6 PASS ---
+PASS file wrong credentials denied
+PASS file pair required and production client pairing succeeds
+PASS file receive 512 KiB exact payload and SHA256 publication
+PASS SHA256 mismatch discarded
+PASS interrupted 12 MiB transfer resumes at receiver checkpoint, final bytes exact
+PASS file receiver stop closes port and removes staged file
+
+--- ics_policy: 7 PASS ---
+PASS ICS clean start allowed
+PASS external identical pair remains unowned
+PASS foreign two-adapter sharing not disabled
+PASS wrong direction, partial pair and self-pair rejected
+PASS rollback only touches owned pair
+PASS WinRT ownership needs completion + Success + On
+PASS tagged output and UTF8 hex credential decoding
+
+
+--- Windows x64 native build and local verification (2026-12-12) ---
+Environment: Windows 11 x64; MinGW-w64 GCC 16.2.0 (winlibs UCRT); CMake 4.4 (MinGW Makefiles), per BUILD_1.2.0.md.
+PASS build LinkHelmDesktop.exe (1.28 MB, GUI subsystem, static libgcc/libstdc++, no non-system DLL dependencies)
+PASS build linkhelm_ics.exe (262 KB, static)
+PASS smoke test: GUI process launched; window title "LinkHelm Desktop 1.2.0 (pure C++)"; alive after 4 s; stopped cleanly
+PASS ics_policy 7/7 on Windows (-Wall -Wextra -Werror). Test-only adaptation for GCC 16 -Wdangling-pointer: unnamed brace temporaries bound to const-ref parameters were replaced with named locals; assertions and expected outcomes unchanged.
+NOT RUN host_jvm (23 checks) and file_jvm (6 checks) on Windows: kotlinc is not installed on this machine; the Linux-run results above remain the reference.
+NOT RUN Android APK build and real-device acceptance checklist in BUILD_1.2.0.md (Wi-Fi Direct, hotspot/ICS upstream verification, throughput, real file transfer).

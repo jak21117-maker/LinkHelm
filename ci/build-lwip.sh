@@ -2,7 +2,7 @@
 # build-lwip.sh — 在 MSYS2 MinGW64 环境下编译 LinkHelm 的 Windows 原生 lwIP 引擎。
 #
 # 这个脚本产出 hev-socks5-tunnel.exe（C/C++ 编写，内含 lwIP + Wintun 支持），
-# 落到 laptop_proxy/engine/，正好被 laptop_proxy/engine.py 的 LwipEngine 拉起。
+# 落到 cpp/runtime/engine/，正好被 legacy/python/engine.py 的 LwipEngine 拉起。
 # 协议栈全部在 C 里，Python 只负责编排（生成配置、启停、Wintun 互斥、清理）。
 #
 # 用法（在 MSYS2 的 "MinGW64" 终端里）：
@@ -24,7 +24,7 @@ LWIP_COMMIT="${LWIP_COMMIT:-TODO_PIN_LWIP_COMMIT}"
 
 REPO_URL="https://github.com/heiher/hev-socks5-tunnel"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ENGINE_DIR="$ROOT/laptop_proxy/engine"
+ENGINE_DIR="$ROOT/cpp/runtime/engine"
 SRC="$ROOT/.build/lwip-src"
 OUT="$ENGINE_DIR/hev-socks5-tunnel.exe"
 

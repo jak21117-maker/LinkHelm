@@ -1,5 +1,5 @@
 # build-lwip.ps1 — Windows 入口：调用 MSYS2 MinGW64 执行 ci/build-lwip.sh，
-# 把原生 C/C++ 的 lwIP 引擎 (hev-socks5-tunnel.exe) 编译到 laptop_proxy/engine/。
+# 把原生 C/C++ 的 lwIP 引擎 (hev-socks5-tunnel.exe) 编译到 cpp/runtime/engine/。
 #
 # 前置：已安装 MSYS2，且已执行（在 MSYS2 终端）：
 #   pacman -S mingw-w64-x86_64-toolchain git mingw-w64-x86_64-meson mingw-w64-x86_64-ninja
@@ -32,7 +32,7 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-$Out = Join-Path $RepoRoot "laptop_proxy/engine/hev-socks5-tunnel.exe"
+$Out = Join-Path $RepoRoot "cpp/runtime/engine/hev-socks5-tunnel.exe"
 if (Test-Path $Out) {
     Write-Host "[build-lwip] 成功产出: $Out"
 } else {

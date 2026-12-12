@@ -25,7 +25,9 @@ Windows PC  -- LinkHelm Desktop -->  virtual adapter (10.0.0.1)
 
 ---
 
-**What's new in 1.1.0 (first stable release)** — the Windows desktop app is now the **native C++ edition**: same UI and behavior in a ~0.9 MB executable, instant startup, package shrunk from ~200 MB to ~40 MB. The store booster's subscription chain was rebuilt (system proxy → user proxy → live local-port probe → direct, with automatic sibling-domain failover), the latency test was fixed (UTF-8 percent-encoding of node names), share-link subscriptions (`vless://` `ss://` `vmess://` `trojan://` `hysteria2://`) are converted in-process, and the UI is now fully bilingual including node names. Measured throughput reached **70–80% of the host line speed** with **20–70 ms** typical latency. Both ends run **1.1.0**. The legacy Python edition remains under `laptop_proxy/` for study.
+**What's new in 1.2.0** — the Android host gateway was rebuilt around a single admission ledger, one Dial executor and one NIO selector pool shared by SOCKS5 (8080), the standby ingress (8082) and the HTTP compatibility port (8081), with 800/1400 session budgets (normal/turbo), a bounded HTTP parser and stricter authentication handling. ICS/routing gained explicit WinRT hotspot ownership confirmation, a native route table with a fixed LinkHelm GUID, refusal of foreign sharing instead of disabling it, and explicit failure on foreign VPN /1 routes. File transfer is byte-identical to 1.1.3. The Windows desktop app is rebuilt for 1.2.0 from the same native C++ edition (verified on Windows x64 with MinGW-w64 GCC 16.2: build, GUI smoke test, and the 7-check ICS policy suite all pass — see `RELEASE_NOTES.md`). **No new kernel drivers** — the experimental WFP kernel-callout prototype line was discontinued and nothing driver-related ships. The legacy Python edition remains under `legacy/python/` for study.
+
+**What's new in 1.1.0 (first stable release)** — the Windows desktop app is now the **native C++ edition**: same UI and behavior in a ~0.9 MB executable, instant startup, package shrunk from ~200 MB to ~40 MB. The store booster's subscription chain was rebuilt (system proxy → user proxy → live local-port probe → direct, with automatic sibling-domain failover), the latency test was fixed (UTF-8 percent-encoding of node names), share-link subscriptions (`vless://` `ss://` `vmess://` `trojan://` `hysteria2://`) are converted in-process, and the UI is now fully bilingual including node names. Measured throughput reached **70–80% of the host line speed** with **20–70 ms** typical latency. Both ends run **1.1.0**.
 
 **Download** — get the signed APK and the Windows zip from the [Releases page](https://github.com/jak21117-maker/LinkHelm/releases/latest). Every release is built by GitHub Actions from its tag, ships a `SHA256SUMS.txt` checksum manifest, and pins all third-party binary sources in [`DEPENDENCY_LOCK.md`](DEPENDENCY_LOCK.md).
 
@@ -174,7 +176,7 @@ Windows: it restarts automatically; if it did not, reopen Settings. Android: it 
 
 ## Building from source
 
-Both apps build from this repository. The Windows EXE is the native C++ edition (`cpp/`, MinGW-w64 + CMake); the Android APK with Gradle. The legacy Python edition (`laptop_proxy/`) is kept for study and comparison.
+Both apps build from this repository. The Windows EXE is the native C++ edition (`cpp/`, MinGW-w64 + CMake); the Android APK with Gradle. The legacy Python edition (`legacy/python/`) is kept for study and comparison.
 
 ```bash
 # Android

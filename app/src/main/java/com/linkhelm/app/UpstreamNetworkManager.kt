@@ -48,24 +48,7 @@ internal object UpstreamNetworkManager {
             Socket().use { s ->
                 s.connect(InetSocketAddress(proxyIp, proxyPort), timeoutMs)
                 s.soTimeout = timeoutMs
-                val out = s.getOutputStream()
-                val inp = s.getInputStream()
-                // Offer no-auth and user/pass; the host picks.
-                out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
-                out.flush()
-                val method = ByteArray(2)
-                if (!readFully(inp, method) || method[0] != 0x05.toByte()) return@runCatching false
-                when (method[1].toInt() and 0xFF) {
-                    0x02 -> {
-                        out.write(Socks5Parser.buildUserPassRequest(user, pass))
-                        out.flush()
-                        val auth = ByteArray(2)
-                        if (!readFully(inp, auth) || auth[1] != 0x00.toByte()) return@runCatching false
-                    }
-                    0x00 -> { /* no-auth accepted (legacy host) */ }
-                    else -> return@runCatching false
-                }
-                true
+                Socks5Parser.clientGreeting(s.getInputStream(),s.getOutputStream(),user,pass,Socks5Parser.AuthPolicy.LEGACY_OK)==null
             }
         }.getOrDefault(false)
     }
@@ -95,13 +78,4 @@ internal object UpstreamNetworkManager {
         return null
     }
 
-    private fun readFully(inp: InputStream, buf: ByteArray): Boolean {
-        var r = 0
-        while (r < buf.size) {
-            val n = inp.read(buf, r, buf.size - r)
-            if (n < 0) return false
-            r += n
-        }
-        return true
-    }
 }

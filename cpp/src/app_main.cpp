@@ -35,6 +35,7 @@
 #include "file_transfer.h"
 #include "ft_receiver.h"
 #include "net_control.h"
+#include "share_reply.h"
 #include "subscription.h"
 #include "tray.h"
 #include "tun_manager.h"
@@ -89,7 +90,7 @@ struct App {
     HWND ft_target = nullptr, ft_browse = nullptr, ft_send = nullptr,
         ft_progress = nullptr, ft_pair_ip = nullptr, ft_pair_btn = nullptr;
     HWND ft_file = nullptr;
-    HWND udp_btn = nullptr, ics_btn = nullptr;
+    HWND udp_btn = nullptr;
     HWND settings_btn = nullptr, about_btn = nullptr;
     HWND ics_wifi = nullptr, ics_eth = nullptr, ics_eth_combo = nullptr;
     HWND ics_info = nullptr, ics_start = nullptr, ics_stop = nullptr;
@@ -1297,7 +1298,7 @@ static LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-std::wstring RunPowerShell(const std::wstring& script, DWORD timeoutMs = 15000);
+std::wstring RunPowerShell(const std::wstring& script, DWORD timeoutMs = 15000, bool* completed = nullptr);
 
 void BuildUi(HWND hwnd) {
     // ---- tab strip (pages mirror the py app: 连接 / 共享传输 / 加速) ----
@@ -1453,42 +1454,6 @@ void BuildUi(HWND hwnd) {
         WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL | ES_READONLY,
         296, y, 150, 24, pc, nullptr, g_app.inst, nullptr);
 
-    // beta1.0.91: ASYNC hotspot SSID/pass prefill — the sync version froze
-    // WM_CREATE for up to 15s (UI looked dead, fields empty on quick looks).
-    std::thread([] {
-        std::wstring rep = RunPowerShell(
-            L"$ErrorActionPreference='SilentlyContinue'\n"
-            L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-            L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-            L"::GetInternetConnectionProfile()\n"
-            L"if($p){$m=[Windows.Networking.NetworkOperators."
-            L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-            L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p)\n"
-            L"$c=$m.GetCurrentAccessPointConfiguration()\n"
-            L"Write-Output ('SSID:'+$c.Ssid)\n"
-            L"Write-Output ('PASS:'+$c.Passphrase)}\n");
-        auto pick = [](const std::wstring& rep, const wchar_t* tag) {
-            std::wstring v;
-            size_t p1 = rep.find(tag);
-            if (p1 != std::wstring::npos) {
-                size_t e = rep.find(L'\n', p1);
-                v = rep.substr(p1 + wcslen(tag),
-                               e == std::wstring::npos
-                                   ? std::wstring::npos
-                                   : e - p1 - wcslen(tag));
-                while (!v.empty() && (v.back() == L'\r' || v.back() == L' '))
-                    v.pop_back();
-            }
-            return v;
-        };
-        std::wstring ssid0 = pick(rep, L"SSID:");
-        std::wstring pass0 = pick(rep, L"PASS:");
-        if (g_app.ics_ssid && !ssid0.empty())
-            UiText(g_app.ics_ssid, ssid0.c_str());
-        if (g_app.ics_pass && !pass0.empty())
-            UiText(g_app.ics_pass, pass0.c_str());
-        if (!ssid0.empty()) Log(L"[ics] hotspot: " + ssid0);
-    }).detach();
     y += 30;
     g_app.ics_info = MakeLabel(pc, TR(L"Sharing off", L"未开启共享"), 26, y,
                                400, 20);
@@ -1685,73 +1650,77 @@ void SwitchPage(int which) {  // 0=conn 1=share 2=accel
 
 // ---- ICS share start/stop (02 panel; C++ orchestrates, WinRT tethering
 // script + C++ ics module execute) ----
-std::wstring RunPowerShell(const std::wstring& script, DWORD timeoutMs) {
-    // beta1.0.91: inline "-Command <long script>" gets mangled by the PS
-    // parser ($ vars, type literals) - the SSID prefill came back EMPTY for
-    // exactly this reason (live-verified). Write the script to a temp file
-    // and run it with -File: robust for any content.
-    // beta1.0.95: (1) UNIQUE temp name per call — the startup SSID prefill
-    // thread and an ICS start used to clobber/delete the SAME lh_run.ps1
-    // under each other (real "script error" source). (2) Timeout is a
-    // parameter: the hotspot start script legitimately needs ~30s
-    // (StartTetheringAsync wait + adapter retry loop); the old hard 15s
-    // TerminateProcess killed it mid-run — the hotspot DID turn on but the
-    // GUID never printed, so the UI reported a failure. Display bug root.
+// Extract line-start tags from an explicit hotspot operation; never log credentials.
+std::wstring TagValue(const std::wstring& rep,const wchar_t* tag) { return sharing::Tag(rep,tag); }
+// Explicit user operations only. Never create a tethering manager on Connect.
+const wchar_t* kPsManager =
+    LR"PS($ErrorActionPreference='Stop'
+$p=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+if($p -and $p.NetworkAdapter){
+$m=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p)
+)PS";
+const wchar_t* kPsCredentials=LR"PS(
+try {
+$c=$m.GetCurrentAccessPointConfiguration()
+Write-Output ('SSID_HEX:'+([BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$c.Ssid))).Replace('-',''))
+Write-Output ('PASS_HEX:'+([BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$c.Passphrase))).Replace('-',''))
+} catch { Write-Output 'CONFIG_UNAVAILABLE' }
+)PS";
+const wchar_t* kPsAwait=LR"PS(
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and $_.GetGenericArguments().Count -eq 1 -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+} | Select-Object -First 1
+if(-not $asTask){throw 'WinRT task adapter unavailable'}
+$type=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+$awaitResult=$asTask.MakeGenericMethod($type)
+function Await-Tether($operation){
+    $task=$awaitResult.Invoke($null,@($operation))
+    if(-not $task.Wait(15000)){Write-Output 'RESULT:Pending';return}
+    Write-Output ('RESULT:'+$task.Result.Status.ToString())
+}
+)PS";
+std::wstring RunPowerShell(const std::wstring& script, DWORD timeoutMs, bool* completed) {
+    if(completed) *completed=false;
+    // Runs via a temp .ps1 so (1) quoting layers cannot nest under each
+    // other (a real "script error" source), and (2) the temp file name is a
+    // GUID that is never printed, so the UI cannot report it as a failure.
+    // v0.8.1: CREATE_NEW — the name is exclusive, so no other process can
+    // replace the file between writing it and the elevated run (TOCTOU).
+    static std::atomic<unsigned long> serial{0};
     wchar_t tmp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tmp);
     std::wstring file = std::wstring(tmp) + L"lh_run_" +
         std::to_wstring(GetCurrentProcessId()) + L"_" +
-        std::to_wstring(GetTickCount64()) + L".ps1";
-    FILE* f = _wfopen(file.c_str(), L"wb");
-    if (!f) return L"";
-    fwrite("\xEF\xBB\xBF", 1, 3, f);  // UTF-8 BOM
-    std::string body;
-    {
-        int n = WideCharToMultiByte(CP_UTF8, 0, script.c_str(),
-                                    (int)script.size(), nullptr, 0,
-                                    nullptr, nullptr);
-        body.resize(n);
-        WideCharToMultiByte(CP_UTF8, 0, script.c_str(), (int)script.size(),
-                            &body[0], n, nullptr, nullptr);
-    }
-    fwrite(body.c_str(), 1, body.size(), f);
-    fclose(f);
+        std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(++serial) + L".ps1";
+    HANDLE hf = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr,
+                            CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return L"";
+    std::string body = Utf8(L"[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)\n" + script);
+    DWORD w1 = 0, w2 = 0;
+    const bool head_ok = WriteFile(hf, "\xEF\xBB\xBF", 3, &w1, nullptr) && w1 == 3;
+    const bool body_ok = WriteFile(hf, body.c_str(), (DWORD)body.size(), &w2, nullptr) &&
+                         w2 == body.size();
+    CloseHandle(hf);
+    if (!head_ok || !body_ok) { DeleteFileW(file.c_str()); return L""; }
 
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE r = nullptr, w = nullptr;
-    if (!CreatePipe(&r, &w, &sa, 0)) return L"";
-    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = w;
-    si.hStdError = w;
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive "
-                       L"-ExecutionPolicy Bypass -File \"" + file + L"\"";
-    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-    buf.push_back(L'\0');
-    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(r);
-        CloseHandle(w);
-        return L"";
-    }
-    CloseHandle(w);
     std::string out;
-    char rb[4096];
-    DWORD n = 0;
-    while (ReadFile(r, rb, sizeof(rb), &n, nullptr) && n) out.append(rb, n);
-    CloseHandle(r);
-    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT)
-        TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    DWORD code=STILL_ACTIVE;
+    bool ok = linkhelm::RunChild(
+        L"powershell.exe -NoProfile -NonInteractive "
+        L"-ExecutionPolicy Bypass -File \"" + file + L"\"",
+        true, timeoutMs, &out, &code);
+    // The temp script must die even when the spawn itself failed.
     DeleteFileW(file.c_str());
-    int wn = MultiByteToWideChar(CP_ACP, 0, out.c_str(), -1, nullptr, 0);
-    std::wstring ws((size_t)(wn ? wn - 1 : 0), L'\0');
-    if (wn) MultiByteToWideChar(CP_ACP, 0, out.c_str(), -1, &ws[0], wn);
+    const bool success=ok && code==0;
+    if(completed) *completed=success;
+    else if(!success) return L"";
+    // Preserve partial evidence for callers which explicitly check completion.
+    if(out.empty()) return {};
+    int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, out.data(), (int)out.size(), nullptr, 0);
+    if(wn<=0) return {};
+    std::wstring ws((size_t)wn, L'\0');
+    if(!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, out.data(), (int)out.size(), ws.data(), wn))return {};
     return ws;
 }
 
@@ -1762,262 +1731,194 @@ std::string RunIcsModule(const std::wstring& args, std::wstring* error) {
     auto slash = d.rfind(L'\\');
     if (slash != std::wstring::npos) d = d.substr(0, slash);
     std::wstring exe = d + L"\\engine\\linkhelm_ics.exe";
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE r = nullptr, w = nullptr;
-    if (!CreatePipe(&r, &w, &sa, 0)) { if (error) *error = L"pipe"; return ""; }
-    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = w;
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + exe + L"\" " + args;
-    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(r); CloseHandle(w);
-        if (error) *error = L"C++ ICS 模块未能启动";
+    std::string out;
+    DWORD code=STILL_ACTIVE;
+    const bool completed=linkhelm::RunChild(L"\"" + exe + L"\" " + args, false, 15000,
+                            &out,&code);
+    if (!completed || code!=0) {
+        if (error) *error = !completed ? L"ICS helper did not finish" :
+            L"ICS helper exit="+std::to_wstring(code);
         return "";
     }
-    CloseHandle(w);
-    std::string out;
-    char buf[8192];
-    DWORD n = 0;
-    while (ReadFile(r, buf, sizeof(buf), &n, nullptr) && n) out.append(buf, n);
-    CloseHandle(r);
-    if (WaitForSingleObject(pi.hProcess, 15000) == WAIT_TIMEOUT)
-        TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return out;
 }
 
-void WorkerIcsStart() {
-    bool wifi = SendMessageW(g_app.ics_wifi, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    Log(wifi ? L"[ics] Wi-Fi hotspot mode: starting system hotspot..."
-             : L"[ics] Ethernet mode: enumerating physical adapters...");
-    std::wstring outGuid;
-    std::wstring ssid, pass;
-
-    if (wifi) {
-        // beta1.0.95: EXACT beta1.0.3 START_HOTSPOT script (the version that
-        // worked in the field): Find-TetheringAdapter with cloned-NIC
-        // fallback (Win11 Wi-Fi 7), 192.168.137.1 identification, retry
-        // loop, rollback on failure. Run via the file-based runner.
-        // beta1.0.95: 45s budget — the script itself can legitimately take
-        // ~30s (15s StartTetheringAsync wait + 10s adapter retry); the old
-        // 15s default killed it mid-flight.
-        std::wstring rep = RunPowerShell(
-            L"$ErrorActionPreference='Stop';\n"
-            L"function Find-TetheringAdapter {\n"
-            L"  $cands = @(Get-NetAdapter -IncludeHidden | Where-Object {\n"
-            L"    $_.Status -eq 'Up' -and\n"
-            L"    $_.InterfaceDescription -like '*Microsoft Wi-Fi Direct Virtual Adapter*' })\n"
-            L"  if ($cands.Count -gt 1) {\n"
-            L"    $preferred = @($cands | Where-Object { $_.InterfaceDescription -like '*#2' })\n"
-            L"    if ($preferred.Count -ge 1) { return @($preferred[0]) } }\n"
-            L"  if ($cands.Count -eq 1) { return $cands }\n"
-            L"  $ipEntries = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |\n"
-            L"    Where-Object { $_.IPAddress -like '192.168.137.*' } |\n"
-            L"    Sort-Object { $_.IPAddress -eq '192.168.137.1' } -Descending)\n"
-            L"  foreach ($entry in $ipEntries) {\n"
-            L"    $byIp = @(Get-NetAdapter -IncludeHidden | Where-Object {\n"
-            L"      $_.Status -eq 'Up' -and $_.InterfaceIndex -eq $entry.InterfaceIndex -and\n"
-            L"      $_.InterfaceDescription -notlike '*WAN Miniport*' })\n"
-            L"    if ($byIp.Count -eq 1) { return $byIp } }\n"
-            L"  return @() }\n"
-            L"$started=$false; $manager=$null; $profile=$null\n"
-            L"try {\n"
-            L"  $profile=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()\n"
-            L"  if (-not $profile) { Write-Output 'ERR Windows has no internet connection profile. Connect first, then retry.'; exit }\n"
-            L"  $manager=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)\n"
-            L"  if (-not $manager) { Write-Output 'ERR Windows Mobile Hotspot unavailable. Use Ethernet.'; exit }\n"
-            L"  if ($manager.TetheringOperationalState.ToString() -ne 'On') {\n"
-            L"    $manager.StartTetheringAsync() | Out-Null; $started=$true\n"
-            L"    for ($i=0; $i -lt 30 -and $manager.TetheringOperationalState.ToString() -ne 'On'; $i++) { Start-Sleep -Milliseconds 500 } }\n"
-            L"  if ($manager.TetheringOperationalState.ToString() -ne 'On') { Write-Output 'ERR hotspot did not start'; exit }\n"
-            L"  $adapters=@()\n"
-            L"  for ($i=0; $i -lt 5; $i++) {\n"
-            L"    $adapters = @(Find-TetheringAdapter)\n"
-            L"    if ($adapters.Count -eq 1) { break }; Start-Sleep -Seconds 2 }\n"
-            L"  if ($adapters.Count -ne 1) { Write-Output 'ERR could not identify hotspot adapter (cloned NIC). Sharing skipped; system NAT carries it.'; exit }\n"
-            L"  $config = $manager.GetCurrentAccessPointConfiguration()\n"
-            L"  Write-Output ('GUID:'+$adapters[0].InterfaceGuid.ToString())\n"
-            L"  Write-Output ('SSID:'+[string]$config.Ssid)\n"
-        L"  Write-Output ('PASS:'+[string]$config.Passphrase)\n"
-        L"} catch {\n"
-        L"  if ($started -and $manager) { try { $manager.StopTetheringAsync() | Out-Null } catch {} }\n"
-        L"  Write-Output ('ERR '+$_.Exception.Message) }\n",
-            45000);
-        size_t pe = rep.find(L"ERR");
-        if (pe != std::wstring::npos) {
-            // beta1.0.95 DISPLAY FIX: the script may have TIMED OUT after the
-            // hotspot actually turned on (the old 15s cap) or skipped sharing
-            // on a cloned NIC — do NOT trust the error text for the UI state.
-            // Ask the system for the REAL tethering state and reflect THAT.
-            std::wstring probe = RunPowerShell(
-                L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-                L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-                L"::GetInternetConnectionProfile();\n"
-                L"if($p){$m=[Windows.Networking.NetworkOperators."
-                L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-                L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);\n"
-                L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())}\n");
-            bool hotspotOn = probe.find(L"STATE:On") != std::wstring::npos;
-            if (hotspotOn) {
-                // beta1.0.95: the hotspot IS on — "ERR ..." in the log next to
-                // a green "sharing on" looked like a failure (field report).
-                // Downgrade to an informational line; the raw error text stays
-                // out of the log on this path.
-                Log(L"[ics] hotspot ON — sharing layer skipped (cloned NIC), "
-                    L"system NAT carries it");
-                UiText(g_app.ics_info, TR(L"Sharing on (system NAT, cloned NIC)",
-                       L"共享已开启（系统NAT，克隆网卡）"));
-                UiEnable(g_app.ics_start, FALSE);
-                UiEnable(g_app.ics_stop, TRUE);
-            } else {
-                Log(L"[ics] " + rep.substr(pe, 220));
-                UiText(g_app.ics_info, TR(L"Hotspot start failed — see log",
-                       L"热点启动失败——详见日志"));
-            }
-            g_app.ics_busy.store(false); return;
-        }
-        size_t p1 = rep.find(L"GUID:");
-        if (p1 != std::wstring::npos) {
-            size_t e = rep.find(L'\n', p1);
-            outGuid = rep.substr(p1 + 5, e == std::wstring::npos
-                                            ? std::wstring::npos : e - p1 - 5);
-            while (!outGuid.empty() && (outGuid.back() == L'\r' ||
-                                        outGuid.back() == L' '))
-                outGuid.pop_back();
-        }
-        size_t p2 = rep.find(L"SSID:");
-        if (p2 != std::wstring::npos) {
-            size_t e = rep.find(L'\n', p2);
-            ssid = rep.substr(p2 + 5, e == std::wstring::npos
-                                          ? std::wstring::npos : e - p2 - 5);
-            while (!ssid.empty() && (ssid.back() == L'\r' || ssid.back() == L' '))
-                ssid.pop_back();
-        }
-        size_t p3 = rep.find(L"PASS:");
-        if (p3 != std::wstring::npos) {
-            size_t e = rep.find(L'\n', p3);
-            pass = rep.substr(p3 + 5, e == std::wstring::npos
-                                           ? std::wstring::npos : e - p3 - 5);
-            while (!pass.empty() && (pass.back() == L'\r' || pass.back() == L' '))
-                pass.pop_back();
-        }
-        if (outGuid.empty()) {
-            Log(L"[ics] hotspot start failed: " + rep.substr(0, 200));
-            g_app.ics_busy.store(false); return;
-        }
-        Log(L"[ics] hotspot started SSID=" + ssid);
-        if (g_app.ics_ssid) UiText(g_app.ics_ssid, ssid.c_str());
-        if (g_app.ics_pass) UiText(g_app.ics_pass, pass.c_str());
-    } else {
-        int sel = (int)SendMessageW(g_app.ics_eth_combo, CB_GETCURSEL, 0, 0);
-        if (sel < 0) {
-            Log(L"[ics] select an Ethernet adapter first");
-            UiText(g_app.ics_info, TR(L"Pick an adapter in the list first",
-                   L"请先在下拉列表选择适配器"));
-            g_app.ics_busy.store(false); return;
-        }
-        wchar_t guid[128]{};
-        SendMessageW(g_app.ics_eth_combo, CB_GETLBTEXT, sel, (LPARAM)guid);
-        std::wstring g(guid);
-        auto sp = g.find(L'|');
-        if (sp != std::wstring::npos) outGuid = g.substr(0, sp);
-        else outGuid = g;
+static std::wstring g_hotspot_profile; // confirmed Off->On, serialized by ics_busy
+static bool g_share_unknown=false; // unresolved mutation: never repeat; reconcile in Settings
+static bool IsGuidText(const std::wstring& s) {
+    const size_t off=s.size()==38 && s.front()==L'{' && s.back()==L'}' ? 1 : 0;
+    if(s.size()!=36+2*off) return false;
+    for(size_t i=0;i<36;++i){
+        const wchar_t c=s[off+i];
+        if(i==8 || i==13 || i==18 || i==23) { if(c!=L'-')return false; }
+        else if(!((c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f')||(c>=L'A'&&c<=L'F'))) return false;
     }
+    return true;
+}
+// Encode a single Windows argv argument, including embedded JSON quotes.
+static std::wstring QuoteChildArg(const std::wstring& text) {
+    std::wstring out=L"\""; size_t slashes=0;
+    for(wchar_t c:text){
+        if(c==L'\\'){++slashes;continue;}
+        if(c==L'\"')out.append(slashes*2+1,L'\\');
+        else out.append(slashes,L'\\');
+        slashes=0; out+=c;
+    }
+    out.append(slashes*2,L'\\'); out+=L'\"'; return out;
+}
+static void IcsUiOwned(bool owned) {
+    UiEnable(g_app.ics_start,!owned && !g_share_unknown); UiEnable(g_app.ics_stop,owned && !g_share_unknown);
+    UiEnable(g_app.ics_wifi,!owned || g_share_unknown); UiEnable(g_app.ics_eth,!owned && !g_share_unknown);
+    UiEnable(g_app.ics_eth_combo,!owned && !g_share_unknown);
+}
+static bool PublishHotspotCredentials(const std::wstring& rep) {
+    std::string ssid,pass;
+    if(!sharing::Hex(TagValue(rep,L"SSID_HEX:"),ssid) || !sharing::Hex(TagValue(rep,L"PASS_HEX:"),pass)) return false;
+    const auto ssidw=Utf16(ssid),passw=Utf16(pass);
+    if(ssidw.empty() || passw.empty())return false;
+    UiText(g_app.ics_ssid,ssidw.c_str());UiText(g_app.ics_pass,passw.c_str());
+    return true;
+}
+// Read-only query, also usable while hotspot is Off. Explicit radio/tab action,
+// never on initial startup or on the periodic status timer.
+static void WorkerHotspotRead() {
+    bool completed=false;
+    const auto rep=RunPowerShell(std::wstring(kPsManager)+
+        L"Write-Output ('PROFILE:'+$p.NetworkAdapter.NetworkAdapterId.ToString())\n"
+        L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())\n"+
+        kPsCredentials+L"}\n",15000,&completed);
+    const auto state=TagValue(rep,L"STATE:");
+    const bool credentials=completed && PublishHotspotCredentials(rep);
+    // A single Off sample cannot prove that a timed-out WinRT mutation will
+    // never finish later. Keep the mutation guard until explicit reconciliation.
+    const bool owned=!g_app.ics_state.empty()||!g_hotspot_profile.empty();
+    if(g_share_unknown) UiText(g_app.ics_info,TR(L"Sharing unresolved; verify Settings, then restart app",L"共享待确认：检查系统设置后重启本程序"));
+    else if(!credentials) UiText(g_app.ics_info,TR(L"Hotspot config unavailable (last values retained)",L"热点配置不可用（保留上次值）"));
+    else if(state==L"Off") UiText(g_app.ics_info,TR(L"Hotspot off; config ready",L"热点未开启，配置已读取"));
+    else if(!owned) UiText(g_app.ics_info,TR(L"External hotspot: unchanged",L"外部热点：未更改"));
+    IcsUiOwned(owned);g_app.ics_busy.store(false);
+}
+static void RefreshHotspotConfig() {
+    if(g_app.quitting.load() || g_app.ics_busy.exchange(true))return;
+    std::thread(WorkerHotspotRead).detach();
+}
+void WorkerIcsStart(bool wifi,std::wstring selected) {
+    if(g_share_unknown || !g_app.ics_state.empty() || !g_hotspot_profile.empty()) {
+        Log(L"[ics] existing or unresolved sharing; no second mutation");
+        IcsUiOwned(!g_app.ics_state.empty()||!g_hotspot_profile.empty());g_app.ics_busy.store(false);return;
+    }
+    std::wstring outGuid;
+    if(wifi) {
+        Log(L"[ics] starting system hotspot (no extra ICS ENABLE)");
+        bool completed=false;
+        const auto rep=RunPowerShell(std::wstring(kPsManager)+kPsCredentials+
+            L"$state=$m.TetheringOperationalState.ToString()\n"
+            L"if($state -ne 'Off'){Write-Output ('EXTERNAL:'+$state);exit}\n"+
+            kPsAwait+
+            L"Write-Output ('REQUESTED:'+$p.NetworkAdapter.NetworkAdapterId.ToString())\n"
+            L"Await-Tether ($m.StartTetheringAsync())\n"
+            L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())\n"+
+            kPsCredentials+L"} else { Write-Output 'NO_PROFILE' }\n",35000,&completed);
+        PublishHotspotCredentials(rep);
+        const auto profile=TagValue(rep,L"REQUESTED:");
+        const auto result=TagValue(rep,L"RESULT:"),state=TagValue(rep,L"STATE:");
+        if(IsGuidText(profile) && sharing::OwnsStart(completed,result,state)) {
+            g_hotspot_profile=profile;
+            Log(L"[ics] owned hotspot confirmed; system sharing only");
+            UiText(g_app.ics_info,TR(L"Hotspot on (system NAT)",L"热点已开启（系统共享）"));
+        } else if(completed && !TagValue(rep,L"EXTERNAL:").empty()) {
+            Log(L"[ics] external hotspot: unchanged");
+            UiText(g_app.ics_info,TR(L"External hotspot: unchanged",L"外部热点：未更改"));
+        } else {
+            // A timed-out child process is NOT proof that the WinRT operation stopped.
+            g_share_unknown=!completed || (IsGuidText(profile) && (result.empty() || result==L"Pending" || state!=L"Off"));
+            Log(L"[ics] hotspot start not confirmed; no repeated operation");
+            UiText(g_app.ics_info,g_share_unknown?TR(L"Hotspot unresolved; verify Settings, then restart app",L"热点待确认：检查系统设置后重启本程序"):
+                TR(L"Hotspot start failed",L"热点启动失败"));
+        }
+        IcsUiOwned(!g_hotspot_profile.empty());g_app.ics_busy.store(false);return;
+    }
+    if(selected.empty()) {
+        UiText(g_app.ics_info,TR(L"Pick an Ethernet adapter",L"请先选择以太网适配器"));
+        IcsUiOwned(false);g_app.ics_busy.store(false);return;
+    }
+    outGuid=selected.substr(0,selected.find(L'|'));
     // normalize: upper-case, strip braces/spaces
     for (auto& c : outGuid) c = towupper(c);
-    while (!outGuid.empty() && outGuid.front() == L'{') outGuid.erase(0, 1);
     while (!outGuid.empty() && (outGuid.front() == L' ')) outGuid.erase(0, 1);
-    auto cbr = outGuid.find(L'}');
-    if (cbr != std::wstring::npos) outGuid.erase(cbr, 1);
+    while (!outGuid.empty() && outGuid.back() == L' ') outGuid.pop_back();
+    if(outGuid.size()==38 && outGuid.front()==L'{' && outGuid.back()==L'}')
+        outGuid=outGuid.substr(1,36);
 
-    std::string out8 = RunIcsModule(L"ENABLE " + outGuid, nullptr);
-    std::wstring out = Utf16(out8);
-    if (out8.find("\"error\"") != std::string::npos) {
-        Log(L"[ics] sharing enable failed: " + out.substr(0, 300));
-        // beta1.0.95: the hotspot itself is on (script got this far) — probe
-        // and reflect reality instead of leaving a stale "off" display.
-        std::wstring probe2 = RunPowerShell(
-            L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-            L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-            L"::GetInternetConnectionProfile();\n"
-            L"if($p){$m=[Windows.Networking.NetworkOperators."
-            L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-            L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);\n"
-            L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())}\n");
-        if (probe2.find(L"STATE:On") != std::wstring::npos) {
-            UiText(g_app.ics_info, TR(L"Sharing on (system NAT, cloned NIC)",
-                   L"共享已开启（系统NAT，克隆网卡）"));
-            UiEnable(g_app.ics_start, FALSE);
-            UiEnable(g_app.ics_stop, TRUE);
-        }
-        g_app.ics_busy.store(false); return;
+    if(!IsGuidText(outGuid)) {
+        Log(L"[ics] invalid output adapter GUID");
+        IcsUiOwned(!g_hotspot_profile.empty()); g_app.ics_busy.store(false); return;
     }
-    bool skipped = out8.find("ics_skipped") != std::string::npos;
-    g_app.ics_state = L"{\"owned\":true,\"source_guid\":\"\",\"output_guid\":\"" +
-                      outGuid + L"\",\"previous\":[]}";
-    if (skipped) {
-        Log(L"[ics] adapter not in sharing list (cloned NIC); system NAT carries it");
-        UiText(g_app.ics_info, (std::wstring(TR(L"Sharing on (system NAT) ",
-                                        L"共享已开启（系统 NAT）")) + ssid)
-                           .c_str());
+    std::wstring error;
+    const std::string out8 = RunIcsModule(L"ENABLE " + outGuid, &error);
+    const bool skipped = out8.find("\"ics_skipped\":true") != std::string::npos;
+    const bool owned_ics = out8.find("\"owned\":true") != std::string::npos;
+    const bool recognized = out8.find("\"source_guid\":")!=std::string::npos &&
+        out8.find("\"output_guid\":")!=std::string::npos &&
+        out8.find("\"previous\":")!=std::string::npos;
+    if(error.empty() && recognized && owned_ics && !skipped &&
+       out8.find("\"error\"")==std::string::npos) {
+        // Keep the helper's real rollback state (source, destination, previous).
+        // Its DISABLE command is given one properly quoted JSON argument.
+        size_t first=out8.find('{'), last=out8.rfind('}');
+        if(first!=std::string::npos && last!=std::string::npos && last>=first)
+            g_app.ics_state=Utf16(out8.substr(first,last-first+1));
+    }
+    const bool owned_now=!g_app.ics_state.empty() || !g_hotspot_profile.empty();
+    if(!g_app.ics_state.empty()) {
+        Log(L"[ics] owned sharing enabled");
+        UiText(g_app.ics_info,TR(L"Sharing on",L"共享已开启"));
     } else {
-        Log(L"[ics] sharing enabled (LinkHelm-IwIP -> output adapter)");
-        UiText(g_app.ics_info, (std::wstring(TR(L"Sharing on ", L"共享已开启 ")) +
-                        (ssid.empty() ? TR(L"Ethernet", L"以太网") : ssid))
-                           .c_str());
+        if(!error.empty() || out8.empty() || (owned_ics && !recognized) || out8.find("\"unresolved\":true")!=std::string::npos) {g_share_unknown=true;}
+        Log(L"[ics] Ethernet sharing not owned/confirmed" + (error.empty()?L"":L": "+error));
+        UiText(g_app.ics_info,TR(L"Ethernet sharing unconfirmed",L"以太网共享未确认"));
     }
-    UiEnable(g_app.ics_start, FALSE);
-    UiEnable(g_app.ics_stop, TRUE);
+    IcsUiOwned(owned_now);
     g_app.ics_busy.store(false);
 }
 
 void WorkerIcsStop() {
+    if(g_share_unknown){
+        Log(L"[ics] unresolved operation; no repeated mutation; reconcile in Windows settings");
+        IcsUiOwned(!g_app.ics_state.empty()||!g_hotspot_profile.empty());g_app.ics_busy.store(false);return;
+    }
     if (!g_app.ics_state.empty()) {
-        RunIcsModule(L"DISABLE " + g_app.ics_state, nullptr);
-        g_app.ics_state.clear();
+        std::wstring error;
+        const auto result=RunIcsModule(L"DISABLE " + QuoteChildArg(g_app.ics_state), &error);
+        if(error.empty() && result.find("\"ok\":true")!=std::string::npos)
+            g_app.ics_state.clear();
+        else {g_share_unknown=true;Log(L"[ics] owned ICS stop not confirmed; retained rollback state");}
     }
-    RunPowerShell(
-        L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-        L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-        L"::GetInternetConnectionProfile();"
-        L"if($p){$m=[Windows.Networking.NetworkOperators."
-        L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-        L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);"
-        L"if($m.TetheringOperationalState.ToString() -eq 'On')"
-        L"{$m.StopTetheringAsync()|Out-Null}}",
-        45000);
-    // beta1.0.95: StopTetheringAsync is async — give it a moment, then
-    // verify; only show "off" when the system REALLY turned it off.
-    {
-        std::wstring probe3 = RunPowerShell(
-            L"Start-Sleep -Seconds 2;"
-            L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-            L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-            L"::GetInternetConnectionProfile();"
-            L"if($p){$m=[Windows.Networking.NetworkOperators."
-            L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-            L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);"
-            L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())}",
-            20000);
-        if (probe3.find(L"STATE:On") != std::wstring::npos) {
-            Log(L"[ics] stop: hotspot still on (async) — will settle shortly");
-            UiText(g_app.ics_info, TR(L"Stopping… (tap Stop again if it stays on)",
-                   L"停止中…（若仍开启请再点一次）"));
-            g_app.ics_busy.store(false); return;
-        }
+    // Ethernet-only and normal Connect/Disconnect cannot invoke WinRT stop.
+    if (!g_hotspot_profile.empty()) {
+        bool completed=false;
+        const auto rep=RunPowerShell(LR"PS($ErrorActionPreference='Stop'
+)PS"+std::wstring(L"$id='")+g_hotspot_profile+L"'\n"+
+            LR"PS($p=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+if(-not $p -or -not $p.NetworkAdapter -or $p.NetworkAdapter.NetworkAdapterId.ToString() -ne $id){
+  $matches=@([Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles() | Where-Object {$_.NetworkAdapter -and $_.NetworkAdapter.NetworkAdapterId.ToString() -eq $id})
+  if($matches.Count -ne 1){Write-Output 'PROFILE_MISMATCH';exit};$p=$matches[0]
+}
+$m=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p)
+)PS"+kPsAwait+
+            L"if($m.TetheringOperationalState.ToString() -eq 'On'){Await-Tether ($m.StopTetheringAsync())}\n"
+            L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())\n",35000,&completed);
+        if(completed && TagValue(rep,L"STATE:")==L"Off") g_hotspot_profile.clear();
+        else {g_share_unknown=true;Log(L"[ics] owned hotspot stop not confirmed; no other profile modified");}
     }
-    Log(L"[ics] sharing stopped and restored");
-    UiText(g_app.ics_info, TR(L"Sharing off", L"未开启共享"));
-    if (g_app.ics_ssid) UiText(g_app.ics_ssid, L"");
-    if (g_app.ics_pass) UiText(g_app.ics_pass, L"");
-    UiEnable(g_app.ics_start, TRUE);
-    UiEnable(g_app.ics_stop, FALSE);
-    g_app.ics_busy.store(false);
+    const bool pending=!g_app.ics_state.empty() || !g_hotspot_profile.empty();
+    if(pending) UiText(g_app.ics_info,TR(L"Sharing stop unconfirmed; verify Settings",L"共享停止未确认，请检查系统设置"));
+    else {
+        Log(L"[ics] owned sharing stopped (or none owned)");
+        UiText(g_app.ics_info,TR(L"Sharing off",L"未开启共享"));
+        // Retain last confirmed SSID/passphrase while sharing is off.
+    }
+    IcsUiOwned(pending); g_app.ics_busy.store(false);
 }
 
 void RefreshEthList() {
@@ -2193,6 +2094,8 @@ static void RequestQuit() {
     if (g_app.hwnd && IsWindow(g_app.hwnd)) ShowWindow(g_app.hwnd, SW_HIDE);
     Log(TR(L"[quit] cleaning up network...", L"[退出] 正在清理网络…"));
     std::thread([] {
+        while (g_app.ics_busy.exchange(true)) Sleep(50);
+        WorkerIcsStop();
         StopTunnelSafe();
         g_app.accel.Stop();
         if (g_app.hwnd && IsWindow(g_app.hwnd))
@@ -2640,25 +2543,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     UiText(g_app.ft_progress, L"发送中…");
                     std::thread([]{ WorkerSendFile(); }).detach();
                     return 0;
-                case (int)Ctl::IcsStartBtn:
-                    if (g_app.ics_busy.exchange(true)) return 0;
-                    std::thread(WorkerIcsStart).detach();
+                case (int)Ctl::IcsStartBtn: {
+                    if (g_app.quitting.load() || g_app.ics_busy.exchange(true)) return 0;
+                    const bool wifi = SendMessageW(g_app.ics_wifi, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    std::wstring selected;
+                    const auto idx = SendMessageW(g_app.ics_eth_combo, CB_GETCURSEL, 0, 0);
+                    if (idx != CB_ERR) {
+                        const auto len = SendMessageW(g_app.ics_eth_combo, CB_GETLBTEXTLEN, idx, 0);
+                        if (len > 0) { selected.resize((size_t)len+1); SendMessageW(g_app.ics_eth_combo, CB_GETLBTEXT, idx, (LPARAM)selected.data()); selected.resize((size_t)len); }
+                    }
+                    std::thread(WorkerIcsStart, wifi, selected).detach();
                     return 0;
+                }
                 case (int)Ctl::IcsStopBtn:
-                    if (g_app.ics_busy.exchange(true)) return 0;
+                    if (g_app.quitting.load() || g_app.ics_busy.exchange(true)) return 0;
                     std::thread(WorkerIcsStop).detach();
                     return 0;
                 case (int)Ctl::IcsModeEth:
-                    if (HIWORD(wp) == BN_CLICKED) {
+                    if (HIWORD(wp) == BN_CLICKED && !g_app.quitting.load() && !g_app.ics_busy.load()) {
                         RefreshEthList();
-                        UiText(g_app.ics_info, TR(L"Ethernet mode — pick an adapter below",
-                               L"以太网模式——请在下方选择网卡"));
+                        UiText(g_app.ics_info, TR(L"Ethernet mode - pick an adapter", L"以太网模式 - 请选择网卡"));
                     }
                     return 0;
                 case (int)Ctl::IcsModeWifi:
-                    if (HIWORD(wp) == BN_CLICKED) {
-                        UiText(g_app.ics_info, TR(L"Wi-Fi hotspot mode", L"Wi-Fi 热点模式"));
-                    }
+                    if (HIWORD(wp) == BN_CLICKED) RefreshHotspotConfig();
                     return 0;
                 case (int)Ctl::PassEye: {
                     // toggle password visibility
@@ -2743,47 +2651,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             Log(L"[udp] no resolver answered (tunnel down or "
                                 L"UDP blocked)");
                     }).detach();
-                    return 0;
-                }
-                case (int)Ctl::IcsBtn: {
-                    if (HIWORD(wp) == BN_CLICKED) {
-                        bool on = SendMessageW(g_app.ics_btn, BM_GETCHECK, 0, 0) ==
-                                  BST_CHECKED;
-                        if (on) {
-                            Log(L"[ics] enabling sharing via the C++ ICS module...");
-                            std::thread([] {
-                                // pick the first connected physical ethernet
-                                // (the C++ module enumerates exactly those)
-                                wchar_t self[MAX_PATH]{};
-                                GetModuleFileNameW(nullptr, self, MAX_PATH);
-                                std::wstring d(self);
-                                auto slash = d.rfind(L'\\');
-                                if (slash != std::wstring::npos)
-                                    d = d.substr(0, slash);
-                                std::wstring ics = d + L"\\engine\\linkhelm_ics.exe";
-                                STARTUPINFOW si{}; si.cb = sizeof(si);
-                                si.dwFlags = STARTF_USESHOWWINDOW;
-                                si.wShowWindow = SW_HIDE;
-                                PROCESS_INFORMATION pi{};
-                                std::wstring cmd = L"\"" + ics +
-                                    L"\" ENABLE list-first-ethernet";
-                                if (CreateProcessW(nullptr, &cmd[0], nullptr,
-                                                   nullptr, FALSE,
-                                                   CREATE_NO_WINDOW, nullptr,
-                                                   nullptr, &si, &pi)) {
-                                    if (WaitForSingleObject(pi.hProcess, 15000) == WAIT_TIMEOUT)
-                                        TerminateProcess(pi.hProcess, 1);
-                                    CloseHandle(pi.hThread);
-                                    CloseHandle(pi.hProcess);
-                                    Log(L"[ics] sharing enable command executed");
-                                } else {
-                                    Log(L"[ics] C++ ICS module failed to start");
-                                }
-                            }).detach();
-                        } else {
-                            Log(L"[ics] sharing off (auto-cleaned on disconnect too)");
-                        }
-                    }
                     return 0;
                 }
                 case (int)Ctl::SettingsBtn: {
@@ -2882,7 +2749,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MessageBoxW(hwnd,
                         g_lang_zh
                             ? L"【产品说明】\n"
-                              L"LinkHelm Desktop 1.1.3（纯 C++ 版）。本软件通过"
+                              L"LinkHelm Desktop 1.2.0（纯 C++ 版）。本软件通过"
                               L"手机热点把网络共享给电脑与下联设备使用，包含隧道连接、"
                               L"网络共享(ICS)、文件传输、商店加速四大功能。\n\n"
                               L"【开源组件】\n"
@@ -2897,7 +2764,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               L"仅供个人学习与合法用途。使用者应遵守所在地法律法规，"
                               L"不得用于任何违法用途。软件按『现状』提供，不附带任何担保。"
                             : L"[Product]\n"
-                              L"LinkHelm Desktop 1.1.3 (pure C++). Shares the "
+                              L"LinkHelm Desktop 1.2.0 (pure C++). Shares the "
                               L"phone's hotspot Internet with this PC and "
                               L"downstream devices: tunnel connect, network "
                               L"sharing (ICS), file transfer, store boost.\n\n"
@@ -3322,8 +3189,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
     RegisterClassW(&swc);
 
     HWND hwnd = CreateWindowExW(0, kClass,
-        TR(L"LinkHelm Desktop 1.1.3 (pure C++)",
-           L"LinkHelm 桌面版 1.1.3（纯C++）"),
+        TR(L"LinkHelm Desktop 1.2.0 (pure C++)",
+           L"LinkHelm 桌面版 1.2.0（纯C++）"),
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
                                     WS_MINIMIZEBOX,
                                 CW_USEDEFAULT, CW_USEDEFAULT, kWidth, kHeight,

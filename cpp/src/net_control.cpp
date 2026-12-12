@@ -14,6 +14,8 @@
 #include <oleauto.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cctype>
 #include <cwctype>
 #include <fstream>
@@ -95,44 +97,81 @@ bool StartsWithFamily(const std::wstring& name, const std::wstring& base) {
 
 }  // namespace
 
-bool RunCommand(const std::wstring& cmd, std::string* out) {
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
+bool RunChild(const std::wstring& cmd, bool inherit_err, DWORD timeout_ms,
+              std::string* out, DWORD* exit_code) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE r = nullptr, w = nullptr;
     if (!CreatePipe(&r, &w, &sa, 0)) return false;
     SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-
     STARTUPINFOW si{};
-    PROCESS_INFORMATION pi{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.hStdOutput = w;
-    si.hStdError = w;
     si.wShowWindow = SW_HIDE;
-
+    si.hStdOutput = w;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) { CloseHandle(r); CloseHandle(w); return false; }
+    si.hStdInput = nul;
+    si.hStdError = inherit_err ? w : nul;
+    PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
     cmdline.push_back(L'\0');
     if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(nul);
         CloseHandle(r);
         CloseHandle(w);
         return false;
     }
+    CloseHandle(nul);
     CloseHandle(w);
     CloseHandle(pi.hThread);
-
+    // One absolute monotonic deadline covers spawn + every drain slice.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
     std::string buf;
     char tmp[4096];
-    DWORD read = 0;
-    while (ReadFile(r, tmp, sizeof(tmp), &read, nullptr) && read > 0) {
-        buf.append(tmp, read);
+    // Bounded final drain: a short-lived helper can exit with output still
+    // queued in the pipe. Reading it once after WAIT_OBJECT_0 prevents the
+    // old "break on exit" truncation without adding a blocking wait.
+    auto drain = [&]() {
+        for (int i = 0; i < 64; ++i) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(r, nullptr, 0, nullptr, &avail, nullptr) ||
+                avail == 0) break;
+            DWORD got = 0;
+            if (!ReadFile(r, tmp, std::min<DWORD>(avail, sizeof(tmp)), &got, nullptr) || got == 0)
+                break;
+            if (buf.size() + got <= 4 * 1024 * 1024) buf.append(tmp, got);
+        }
+    };
+    bool finished = false;
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) break;
+        const DWORD slice = static_cast<DWORD>(std::min<int64_t>(left, 50));
+        const DWORD wr = WaitForSingleObject(pi.hProcess, slice);
+        if (wr == WAIT_OBJECT_0) { finished = true; break; }
+        if (wr == WAIT_FAILED) break;
+        drain();
     }
+    if (finished) drain();
+    if (!finished) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);  // reap before reading the code
+    }
+    DWORD code = STILL_ACTIVE;
+    const bool got_code = GetExitCodeProcess(pi.hProcess, &code) != FALSE;
     CloseHandle(r);
-    WaitForSingleObject(pi.hProcess, 15000);
     CloseHandle(pi.hProcess);
     if (out) *out = buf;
-    return true;
+    if (exit_code) *exit_code = code;
+    return finished && got_code; // true only for a completed child; inspect exit code
+}
+
+bool RunCommand(const std::wstring& cmd, std::string* out) {
+    DWORD code = STILL_ACTIVE;
+    return RunChild(cmd, true, 15000, out, &code) && code == 0;
 }
 
 std::vector<AdapterInfo> AdapterCensus() {

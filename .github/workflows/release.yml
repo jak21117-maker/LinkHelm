@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # 1.1.0: the desktop app is the native C++ edition (cpp/). The legacy
-      # Python edition stays in the tree under laptop_proxy/ but is no longer
+      # Python edition stays in the tree under legacy/python/ but is no longer
       # the shipped binary.
       - uses: msys2/setup-msys2@v2
         with:
@@ -85,14 +85,12 @@ jobs:
           New-Item -ItemType Directory -Force "$pkg/engine", "$pkg/mihomo" | Out-Null
           Copy-Item cpp/build/LinkHelmDesktop.exe $pkg/
           Copy-Item cpp/dist/lang.txt $pkg/
-          Copy-Item laptop_proxy/engine/hev-socks5-tunnel.exe,`
-                    laptop_proxy/engine/linkhelm_ics.exe,`
-                    laptop_proxy/engine/linkhelm_netops.exe,`
-                    laptop_proxy/engine/linkhelm_supervisor.exe,`
-                    laptop_proxy/engine/msys-2.0.dll,`
-                    laptop_proxy/engine/wintun.dll "$pkg/engine/"
-          Copy-Item laptop_proxy/mihomo/mihomo.exe,`
-                    laptop_proxy/mihomo/verge-mihomo.exe "$pkg/mihomo/"
+          Copy-Item cpp/build/linkhelm_ics.exe "$pkg/engine/"
+          Copy-Item cpp/runtime/engine/hev-socks5-tunnel.exe,`
+                    cpp/runtime/engine/msys-2.0.dll,`
+                    cpp/runtime/engine/wintun.dll "$pkg/engine/"
+          Copy-Item cpp/runtime/mihomo/mihomo.exe,`
+                    cpp/runtime/mihomo/verge-mihomo.exe "$pkg/mihomo/"
           Compress-Archive -Path "$pkg/*" -DestinationPath "LinkHelm.Desktop-${{ github.ref_name }}-win64.zip"
 
       - uses: actions/upload-artifact@v4

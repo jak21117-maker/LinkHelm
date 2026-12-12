@@ -25,7 +25,9 @@ Windows 电脑  -- LinkHelm Desktop -->  虚拟网卡（10.0.0.1）
 
 ---
 
-**1.1.0 更新（首个正式版）** —— Windows 电脑端升级为**原生 C++ 版**：界面与功能不变，单个 ~0.9 MB 可执行文件、启动瞬时、安装包从约 200 MB 缩小到约 40 MB。商店加速的订阅链路全面重构（系统代理 → 用户代理 → 本地端口实时探测 → 直连，多前置域名面板自动切换），延迟测试修复（节点名 UTF-8 百分号编码），分享链接订阅（`vless://` `ss://` `vmess://` `trojan://` `hysteria2://`）进程内直接转换，界面全双语化（含节点名显示）。实测吞吐达到主机网速的 **70–80%**，典型延迟 **20–70 ms**。双端统一 **1.1.0**。旧 Python 版保留在 `laptop_proxy/` 供学习对照。
+**1.2.0 更新** —— 安卓主机端网关重构：一个准入账本、一个拨号执行器、一个 NIO 选择器池，同时服务 SOCKS5 主端口（8080）、备用入口（8082）与 HTTP 兼容端口（8081）；会话预算普通 800 / 加速 1400；HTTP 解析器加边界限制，认证处理更严格。ICS/路由：显式 WinRT 热点启停与所有权确认、原生路由表 + 固定 LinkHelm GUID、遇到外部共享拒绝而非禁用、检测到外部 VPN /1 路由时明确报错。文件传输与 1.1.3 逐字节一致。Windows 电脑端按同一套原生 C++ 代码为 1.2.0 重新构建（已在 Windows x64 上用 MinGW-w64 GCC 16.2 验证：编译、GUI 冒烟测试、7 项 ICS 策略测试全部通过，见 `RELEASE_NOTES.md`）。**不引入任何新的内核驱动**——实验性的 WFP 内核 callout 原型线已终止，正式包不含任何驱动。旧 Python 版保留在 `legacy/python/` 供学习对照。
+
+**1.1.0 更新（首个正式版）** —— Windows 电脑端升级为**原生 C++ 版**：界面与功能不变，单个 ~0.9 MB 可执行文件、启动瞬时、安装包从约 200 MB 缩小到约 40 MB。商店加速的订阅链路全面重构（系统代理 → 用户代理 → 本地端口实时探测 → 直连，多前置域名面板自动切换），延迟测试修复（节点名 UTF-8 百分号编码），分享链接订阅（`vless://` `ss://` `vmess://` `trojan://` `hysteria2://`）进程内直接转换，界面全双语化（含节点名显示）。实测吞吐达到主机网速的 **70–80%**，典型延迟 **20–70 ms**。双端统一 **1.1.0**。旧 Python 版保留在 `legacy/python/` 供学习对照。
 
 **下载** —— 签名 APK 与 Windows zip 请从 [Releases 页面](https://github.com/jak21117-maker/LinkHelm/releases/latest) 获取。每个版本均由 GitHub Actions 从对应 tag 构建，附带 `SHA256SUMS.txt` 校验清单，第三方二进制来源固化在 [`DEPENDENCY_LOCK.md`](DEPENDENCY_LOCK.md)。
 
@@ -174,7 +176,7 @@ Windows：会自动重启；若没有，重新打开设置。安卓：即时生�
 
 ## 从源码构建
 
-两个应用均从本仓库构建。Windows EXE 为**原生 C++ 版**（`cpp/`，MinGW-w64 + CMake）；安卓 APK 用 Gradle 构建。旧 Python 版（`laptop_proxy/`）保留供学习对照。
+两个应用均从本仓库构建。Windows EXE 为**原生 C++ 版**（`cpp/`，MinGW-w64 + CMake）；安卓 APK 用 Gradle 构建。旧 Python 版（`legacy/python/`）保留供学习对照。
 
 ```bash
 # 安卓

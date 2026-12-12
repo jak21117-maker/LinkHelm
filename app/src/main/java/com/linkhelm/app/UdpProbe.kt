@@ -107,26 +107,8 @@ object UdpProbe {
             val output = control.getOutputStream()
             val input = control.getInputStream()
 
-            // v1.5.43: offer both no-auth and user/pass; respond according to the server choice.
-            output.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
-            output.flush()
-            val methodReply = ByteArray(2)
-            if (!readFully(input, methodReply)) return L10n.tr("Incomplete SOCKS5 greeting response", "SOCKS5 问候响应不完整")
-            if (methodReply[0] != 0x05.toByte()) return L10n.tr("SOCKS5 version error 0x%02x".format(methodReply[0]), "SOCKS5 版本错误 0x%02x".format(methodReply[0]))
-            when (methodReply[1].toInt() and 0xFF) {
-                0x02 -> {
-                    val u = socksUser
-                    val p = socksPass
-                    if (u.isNullOrEmpty() || p.isNullOrEmpty()) return L10n.tr("Server requires credentials but none were provided", "服务器要求账号密码但未提供")
-                    output.write(Socks5Parser.buildUserPassRequest(u, p))
-                    output.flush()
-                    val authReply = ByteArray(2)
-                    if (!readFully(input, authReply)) return L10n.tr("Incomplete authentication response", "认证响应不完整")
-                    if (authReply[1] != 0x00.toByte()) return L10n.tr("Authentication failed (wrong account or password)", "认证失败（账号或密码错误）")
-                }
-                0x00 -> { /* no-auth accepted (old server) */ }
-                else -> return L10n.tr("Method rejected 0x%02x".format(methodReply[1]), "方法被拒绝 0x%02x".format(methodReply[1]))
-            }
+            val greeting = Socks5Parser.clientGreeting(input,output,socksUser,socksPass,Socks5Parser.AuthPolicy.LEGACY_OK)
+            if (greeting != null) return L10n.tr("SOCKS5 greeting failed: $greeting", "SOCKS5 握手失败: $greeting")
 
             // UDP ASSOCIATE request: ATYP=1, 0.0.0.0:0
             output.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))

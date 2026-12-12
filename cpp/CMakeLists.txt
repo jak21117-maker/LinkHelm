@@ -6,7 +6,7 @@
 #         -DCMAKE_CXX_COMPILER=../toolchain/mingw64/bin/g++.exe
 #   cmake --build build --parallel
 cmake_minimum_required(VERSION 3.16)
-project(LinkHelmDesktop LANGUAGES CXX)
+project(LinkHelmDesktop VERSION 1.2.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,9 +17,9 @@ endif()
 
 add_executable(LinkHelmDesktop WIN32
     src/app_main.cpp
+    src/version.rc
     src/accel_controller.cpp
     src/net_control.cpp
-    src/relay.cpp
     src/subscription.cpp
     src/tray.cpp
     src/file_transfer.cpp
@@ -49,3 +49,9 @@ target_link_libraries(LinkHelmDesktop PRIVATE
 # and Windows pops a black console window next to the UI (silent-launch fix).
 set_target_properties(LinkHelmDesktop PROPERTIES
     LINK_FLAGS "-municode -mwindows -static -static-libgcc -static-libstdc++ -s -Wl,--gc-sections")
+
+# Build the ownership-aware helper from current source, never from a stale EXE.
+add_executable(linkhelm_ics src/ics_control.cpp)
+target_link_libraries(linkhelm_ics PRIVATE ole32 oleaut32 iphlpapi ws2_32)
+target_compile_options(linkhelm_ics PRIVATE -Os -ffunction-sections -fdata-sections)
+set_target_properties(linkhelm_ics PROPERTIES LINK_FLAGS "-municode -static -static-libgcc -static-libstdc++ -s -Wl,--gc-sections")

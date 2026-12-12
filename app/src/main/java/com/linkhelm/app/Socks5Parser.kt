@@ -17,7 +17,12 @@ internal object Socks5Parser {
 
     const val REPLY_SUCCEEDED = 0
     const val REPLY_GENERAL_FAILURE = 1
+    const val REPLY_NETWORK_UNREACHABLE = 3
+    const val REPLY_HOST_UNREACHABLE = 4
     const val REPLY_CONNECTION_REFUSED = 5
+    const val REPLY_TTL_EXPIRED = 6
+    /** RFC 1929 subnegotiation version. */
+    const val USER_PASS_VERSION = 1
     const val REPLY_COMMAND_NOT_SUPPORTED = 7
     const val REPLY_ADDRESS_NOT_SUPPORTED = 8
 
@@ -66,7 +71,11 @@ internal object Socks5Parser {
      * Returns (username, password) for the caller to verify.
      */
     fun readUserPass(input: InputStream): Pair<String, String> {
-        readByte(input, "user-pass version")
+        val upVersion = readByte(input, "user-pass version")
+        if (upVersion != USER_PASS_VERSION) {
+            throw ProtocolException("Unsupported user-pass version: $upVersion",
+                REPLY_GENERAL_FAILURE)
+        }
         val usernameLength = readByte(input, "username length")
         val username = if (usernameLength > 0) {
             String(readExactly(input, usernameLength, "username"), Charsets.UTF_8)
@@ -83,10 +92,7 @@ internal object Socks5Parser {
         if (version != VERSION) throw ProtocolException("Unsupported request version: $version")
 
         val command = readByte(input, "request command")
-        // v1.5.41: the RSV byte is no longer validated. It is reserved and
-        // meaningless for CONNECT/UDP ASSOCIATE; at least one third-party
         // client emits a nonzero value here, and rejecting it only ever
-        // produced "Invalid SOCKS request" fog in the field log.
         readByte(input, "reserved byte")
 
         val addressType = readByte(input, "address type")
@@ -131,6 +137,56 @@ internal object Socks5Parser {
         require(user.size <= 255 && pass.size <= 255) { "user/pass too long" }
         return byteArrayOf(0x01, user.size.toByte()) + user +
             byteArrayOf(pass.size.toByte()) + pass
+    }
+
+    /** Client greeting policy: STRICT requires the server to pick 0x02. */
+    enum class AuthPolicy { STRICT, LEGACY_OK }
+
+    /**
+     * Shared client greeting for the three client-side probes (host self-test,
+     * uplink keepalive, UDP probe): offer 0x00+0x02, answer the RFC 1929
+     * sub-negotiation, and return a reason token on failure (null = ok).
+     * Call sites map tokens to their own message style; the short-reply tokens
+     * carry the byte count for diagnostics.
+     */
+    fun clientGreeting(
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+        user: String?,
+        pass: String?,
+        policy: AuthPolicy
+    ): String? {
+        output.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
+        output.flush()
+        val method = ByteArray(2)
+        var read = 0
+        while (read < 2) {
+            val n = input.read(method, read, 2 - read)
+            if (n < 0) break
+            read += n
+        }
+        if (read < 2) return "short_greeting:$read"
+        if (method[0] != 0x05.toByte()) return "bad_version:0x%02x".format(method[0])
+        when (method[1].toInt() and 0xFF) {
+            0x02 -> {
+                if (user.isNullOrEmpty() || pass.isNullOrEmpty()) return "no_credentials"
+                output.write(buildUserPassRequest(user, pass))
+                output.flush()
+                val authReply = ByteArray(2)
+                var got = 0
+                while (got < 2) {
+                    val n = input.read(authReply, got, 2 - got)
+                    if (n < 0) break
+                    got += n
+                }
+                if (got < 2) return "short_auth:$got"
+                if (authReply[0] != 0x01.toByte()) return "bad_auth_version:0x%02x".format(authReply[0])
+                if (authReply[1] != 0x00.toByte()) return "auth_failed"
+            }
+            0x00 -> if (policy == AuthPolicy.STRICT) return "no_auth_offered"
+            else -> return "method_rejected:0x%02x".format(method[1])
+        }
+        return null
     }
 
     /**
