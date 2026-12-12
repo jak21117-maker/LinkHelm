@@ -95,7 +95,6 @@ class HostService : Service() {
     // process-wide singleton (see FileTransfer.kt) — no longer a service field.
     // v1.4.0: independent HTTP proxy module for iPhone / no-VPN clients (port 8081).
     // Failure here is non-fatal — the SOCKS5 path stays fully independent.
-    @Volatile
     @Volatile private var httpProxyServer: HttpProxyServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null

@@ -2,6 +2,10 @@
 
 Based on the original LinkHelm 1.1.3 source, the 1.1.3 IO/Dial review and exp v0.8.1. Android applicationId remains `com.linkhelm.app`, versionCode 66, versionName 1.2.0. Windows CMake project, UI title, About page and PE version resource are 1.2.0. The experimental WFP kernel-callout prototype line (beta0.2.x tools) is discontinued; no kernel driver ships in 1.2.0.
 
+## Android build fix (2026-12-12)
+
+- Removed a duplicate `@Volatile` annotation on `httpProxyServer` in `HostService.kt` that blocked `:app:compileReleaseKotlin` (Kotlin: "This annotation is not repeatable"). No behavior change.
+
 ## Windows build and local verification (2026-12-12)
 
 - Toolchain: MinGW-w64 x86_64 GCC 16.2.0 (winlibs, UCRT) + CMake 4.4 (MinGW Makefiles), following `BUILD_1.2.0.md`.
