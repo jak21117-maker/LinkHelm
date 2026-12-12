@@ -13,7 +13,7 @@ Based on the original LinkHelm 1.1.3 source, the 1.1.3 IO/Dial review and exp v0
 - Product smoke test: the GUI process launched, the window title read `LinkHelm Desktop 1.2.0 (pure C++)`, it stayed alive and was stopped cleanly.
 - ICS policy regression: `tests/ics_policy/main.cpp` compiled with `-Wall -Wextra -Werror` and passed 7/7 on Windows. Test-only adaptation for GCC 16's `-Wdangling-pointer` diagnostics: unnamed brace temporaries bound to const-ref parameters were replaced with named locals; assertions and expected outcomes are unchanged.
 - JVM regressions (23 host + 6 file checks) were executed on Linux as recorded in `TEST_RESULTS.txt`; kotlinc is not available on the Windows build machine, so they were not re-run here.
-- Still pending: the Android APK build and the real-device acceptance checklist in `BUILD_1.2.0.md` (Wi-Fi Direct, hotspot/ICS upstream verification, throughput, real file transfer).
+- Android release APK is built by the tag-triggered GitHub Actions workflow. Still pending: the real-device acceptance checklist in `BUILD_1.2.0.md` (Wi-Fi Direct, hotspot/ICS upstream verification, throughput, real file transfer).
 
 ## Active architecture
 
